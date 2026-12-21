@@ -1,35 +1,52 @@
 import { Hono } from "hono";
 import { handle } from "hono/aws-lambda";
 import { cors } from "hono/cors";
+import { logger } from "hono/logger";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import { auth } from "./auth";
-import { db, trip, chatSession, chatMessage, flightSearch } from "./db";
-import { desc, eq } from "drizzle-orm";
+import { db, travelActivity, trip, tripActivity } from "./db";
+import {
+  getActivityById,
+  listActivities,
+  serializeActivityRow,
+  upsertActivity,
+  type ActivityRecord,
+} from "./services/activities";
+import { getIntegrationsStatus, registerAiRoutes } from "./routes/ai";
+import { resolveCorsOrigin } from "./services/cors";
 
 const app = new Hono();
 
-// Enable CORS for mobile app and web requests
+// Request logger for instant terminal visibility
+app.use("*", logger());
+
+// Enable CORS for CloudFront web app, Expo Go, standalone mobile app, and local dev
 app.use(
   "*",
   cors({
-    origin: (origin) => origin || "*",
+    origin: (origin) => resolveCorsOrigin(origin),
     allowHeaders: ["Content-Type", "Authorization", "Cookie"],
     allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
     credentials: true,
   }),
 );
 
-// Health check endpoint
+// Health check & integration status endpoint
 app.get("/", (c) => {
   return c.json({
     status: "ok",
     app: "TravelApp API",
-    version: "1.0.0",
+    version: "2.0.0",
     time: new Date().toISOString(),
   });
 });
 
 app.get("/api/health", (c) => {
-  return c.json({ status: "healthy", timestamp: Date.now() });
+  return c.json({
+    status: "healthy",
+    timestamp: Date.now(),
+    integrations: getIntegrationsStatus(),
+  });
 });
 
 // Better Auth API route handler
@@ -41,7 +58,7 @@ app.on(["POST", "GET"], "/api/auth/*", (c) => {
 // Travel & Trips API Endpoints
 // -------------------------------------------------------------
 
-// List trips (or filter by user)
+// List trips for authenticated user (including linked activities)
 app.get("/api/trips", async (c) => {
   try {
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
@@ -55,7 +72,35 @@ app.get("/api/trips", async (c) => {
       .where(eq(trip.userId, session.user.id))
       .orderBy(desc(trip.createdAt));
 
-    return c.json({ trips });
+    if (trips.length === 0) {
+      return c.json({ trips: [] });
+    }
+
+    const tripIds = trips.map((t) => t.id);
+    const links = await db
+      .select({
+        tripId: tripActivity.tripId,
+        dayNumber: tripActivity.dayNumber,
+        activity: travelActivity,
+      })
+      .from(tripActivity)
+      .innerJoin(travelActivity, eq(tripActivity.activityId, travelActivity.id))
+      .where(inArray(tripActivity.tripId, tripIds))
+      .orderBy(desc(tripActivity.createdAt));
+
+    const activitiesByTrip = new Map<string, ActivityRecord[]>();
+    for (const row of links) {
+      const list = activitiesByTrip.get(row.tripId) ?? [];
+      list.push(serializeActivityRow(row.activity));
+      activitiesByTrip.set(row.tripId, list);
+    }
+
+    const enrichedTrips = trips.map((t) => ({
+      ...t,
+      activities: activitiesByTrip.get(t.id) ?? [],
+    }));
+
+    return c.json({ trips: enrichedTrips });
   } catch (error: any) {
     return c.json({ error: error.message || "Failed to fetch trips" }, 500);
   }
@@ -89,13 +134,211 @@ app.post("/api/trips", async (c) => {
       })
       .returning();
 
-    return c.json({ trip: newTrip }, 201);
+    return c.json({ trip: { ...newTrip, activities: [] } }, 201);
   } catch (error: any) {
     return c.json({ error: error.message || "Failed to create trip" }, 500);
   }
 });
 
-// Flight Search endpoint
+// Update trip status
+app.patch("/api/trips/:id", async (c) => {
+  try {
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session?.user?.id) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+
+    const id = c.req.param("id");
+    const body = await c.req.json();
+    const validStatuses = ["planning", "booked", "completed", "cancelled"];
+    if (!validStatuses.includes(body.status)) {
+      return c.json({ error: "Invalid trip status" }, 400);
+    }
+
+    const [updatedTrip] = await db
+      .update(trip)
+      .set({ status: body.status, updatedAt: new Date() })
+      .where(and(eq(trip.id, id), eq(trip.userId, session.user.id)))
+      .returning();
+
+    if (!updatedTrip) {
+      return c.json({ error: "Trip not found" }, 404);
+    }
+
+    return c.json({ trip: updatedTrip });
+  } catch (error: any) {
+    return c.json({ error: error.message || "Failed to update trip" }, 500);
+  }
+});
+
+// Delete a trip
+app.delete("/api/trips/:id", async (c) => {
+  try {
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session?.user?.id) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+
+    const id = c.req.param("id");
+    const deleted = await db
+      .delete(trip)
+      .where(and(eq(trip.id, id), eq(trip.userId, session.user.id)))
+      .returning({ id: trip.id });
+
+    if (deleted.length === 0) {
+      return c.json({ error: "Trip not found" }, 404);
+    }
+
+    return c.json({ deleted: true });
+  } catch (error: any) {
+    return c.json({ error: error.message || "Failed to delete trip" }, 500);
+  }
+});
+
+// Attach an activity/event to a trip
+app.post("/api/trips/:tripId/activities", async (c) => {
+  try {
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session?.user?.id) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+
+    const tripId = c.req.param("tripId");
+    const body = await c.req.json();
+    const { activityId, dayNumber, notes } = body;
+
+    if (!activityId) {
+      return c.json({ error: "activityId is required" }, 400);
+    }
+
+    const ownedTrip = await db
+      .select({ id: trip.id })
+      .from(trip)
+      .where(and(eq(trip.id, tripId), eq(trip.userId, session.user.id)))
+      .limit(1);
+
+    if (ownedTrip.length === 0) {
+      return c.json({ error: "Trip not found" }, 404);
+    }
+
+    const existingLink = await db
+      .select({ id: tripActivity.id })
+      .from(tripActivity)
+      .where(
+        and(
+          eq(tripActivity.tripId, tripId),
+          eq(tripActivity.activityId, activityId),
+        ),
+      )
+      .limit(1);
+
+    if (existingLink.length > 0) {
+      return c.json({ attached: true, alreadyAttached: true });
+    }
+
+    const [created] = await db
+      .insert(tripActivity)
+      .values({
+        tripId,
+        activityId,
+        dayNumber: typeof dayNumber === "number" ? dayNumber : undefined,
+        notes,
+      })
+      .returning();
+
+    return c.json({ attached: true, link: created }, 201);
+  } catch (error: any) {
+    return c.json({ error: error.message || "Failed to attach activity" }, 500);
+  }
+});
+
+// Detach an activity/event from a trip
+app.delete("/api/trips/:tripId/activities/:activityId", async (c) => {
+  try {
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session?.user?.id) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+
+    const tripId = c.req.param("tripId");
+    const activityId = c.req.param("activityId");
+
+    const ownedTrip = await db
+      .select({ id: trip.id })
+      .from(trip)
+      .where(and(eq(trip.id, tripId), eq(trip.userId, session.user.id)))
+      .limit(1);
+
+    if (ownedTrip.length === 0) {
+      return c.json({ error: "Trip not found" }, 404);
+    }
+
+    await db
+      .delete(tripActivity)
+      .where(
+        and(
+          eq(tripActivity.tripId, tripId),
+          eq(tripActivity.activityId, activityId),
+        ),
+      );
+
+    return c.json({ removed: true });
+  } catch (error: any) {
+    return c.json({ error: error.message || "Failed to remove activity" }, 500);
+  }
+});
+
+// -------------------------------------------------------------
+// Events & Activities Catalog API Endpoints (Postgres-backed)
+// -------------------------------------------------------------
+
+app.get("/api/activities", async (c) => {
+  try {
+    const destination = c.req.query("destination");
+    const category = c.req.query("category");
+    const search = c.req.query("search");
+    const activities = await listActivities({ destination, category, search });
+    return c.json({ activities });
+  } catch (error: any) {
+    return c.json({ error: error.message || "Failed to fetch activities" }, 500);
+  }
+});
+
+app.get("/api/activities/:id", async (c) => {
+  try {
+    const id = c.req.param("id");
+    const activity = await getActivityById(id);
+    if (!activity) {
+      return c.json({ error: "Activity not found" }, 404);
+    }
+    return c.json({ activity });
+  } catch (error: any) {
+    return c.json({ error: error.message || "Failed to fetch activity" }, 500);
+  }
+});
+
+app.post("/api/activities", async (c) => {
+  try {
+    const body = await c.req.json();
+    if (!body?.title || !body?.destination || !body?.summary) {
+      return c.json(
+        { error: "title, destination, and summary are required" },
+        400,
+      );
+    }
+    const activity = await upsertActivity({
+      ...body,
+      description: body.description || body.summary,
+    });
+    return c.json({ activity }, 201);
+  } catch (error: any) {
+    return c.json({ error: error.message || "Failed to save activity" }, 500);
+  }
+});
+
+// -------------------------------------------------------------
+// Flight Search Endpoint
+// -------------------------------------------------------------
 app.post("/api/flights/search", async (c) => {
   try {
     const body = await c.req.json();
@@ -105,7 +348,6 @@ app.post("/api/flights/search", async (c) => {
       return c.json({ error: "origin, destination, and departureDate are required" }, 400);
     }
 
-    // Mock realistic flight search results with pricing & airline details
     const sampleAirlines = [
       { code: "DL", name: "Delta Air Lines" },
       { code: "UA", name: "United Airlines" },
@@ -114,7 +356,7 @@ app.post("/api/flights/search", async (c) => {
     ];
 
     const flights = sampleAirlines.map((airline, idx) => {
-      const basePrice = 240 + idx * 65 + (Math.floor(Math.random() * 80));
+      const basePrice = 240 + idx * 65 + Math.floor(Math.random() * 80);
       return {
         id: `fl-${airline.code.toLowerCase()}-${Date.now()}-${idx}`,
         airline: airline.name,
@@ -142,57 +384,9 @@ app.post("/api/flights/search", async (c) => {
   }
 });
 
-// AI Travel Chat Assistant endpoint powered by Mastra Agent
-app.post("/api/chat", async (c) => {
-  try {
-    const body = await c.req.json();
-    const { message, destination } = body;
-
-    if (!message) {
-      return c.json({ error: "Message is required" }, 400);
-    }
-
-    let agentReply: string;
-    let toolResults: any[] = [];
-
-    // Check if OPENAI_API_KEY is configured for live Mastra agent execution
-    if (process.env.OPENAI_API_KEY) {
-      try {
-        const { travelAgent } = await import("./mastra");
-        const prompt = destination
-          ? `User is planning a trip to ${destination}. Request: ${message}`
-          : message;
-
-        const response = await travelAgent.generate([
-          { role: "user", content: prompt },
-        ]);
-        agentReply = response.text || "I have analyzed your travel request.";
-        if (response.toolResults) {
-          toolResults = response.toolResults;
-        }
-      } catch (agentError: any) {
-        console.warn("Mastra agent execution warning:", agentError.message);
-        agentReply = `I'd love to help you plan your journey to ${destination || "your destination"}! Regarding "${message}": I can prepare complete flight options, hotel suggestions, and day-by-day itineraries.`;
-      }
-    } else {
-      agentReply = `[Mastra Concierge] Planning for: ${destination || "your destination"}. To activate live LLM generation, set your OPENAI_API_KEY via 'sst secret set' or in .env.`;
-    }
-
-    return c.json({
-      reply: agentReply,
-      agent: "TravelConcierge",
-      toolResults,
-      suggestedActions: [
-        { label: "Search Flights", action: "search_flights" },
-        { label: "Explore Hotels", action: "explore_hotels" },
-        { label: "Create Itinerary", action: "create_itinerary" },
-      ],
-      timestamp: new Date().toISOString(),
-    });
-  } catch (error: any) {
-    return c.json({ error: error.message || "Failed to process chat message" }, 500);
-  }
-});
+// Also mount AI routes on the main server so local `npm run server:dev` handles everything on :3000.
+// In AWS SST deployment, clients send AI traffic to the dedicated long-timeout `AiApi` Lambda URL.
+registerAiRoutes(app);
 
 // Export Lambda handler for SST Ion Function deployment
 export const handler = handle(app);

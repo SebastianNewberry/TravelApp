@@ -1,29 +1,51 @@
 import { Agent } from "@mastra/core/agent";
-import { Resource } from "sst";
+import {
+  getOpenAiApiKey,
+  getOpenRouterApiKey,
+  getOpenRouterModelId,
+} from "../../services/secrets";
+import { saveRecommendedActivityTool } from "../tools/activities";
 import { searchFlightsTool } from "../tools/flights";
 import { createItineraryTool } from "../tools/itinerary";
+import { liveWebSearchTool } from "../tools/web-search";
 
-// Ensure OPENAI_API_KEY is available to Mastra from SST Resource if linked
-try {
-  if (typeof Resource !== "undefined" && (Resource as any).OPENAI_API_KEY?.value) {
-    process.env.OPENAI_API_KEY = (Resource as any).OPENAI_API_KEY.value;
+function resolveTravelModel(): string {
+  const openRouterKey = getOpenRouterApiKey();
+  if (openRouterKey) {
+    process.env.OPENROUTER_API_KEY = openRouterKey;
+    return getOpenRouterModelId();
   }
-} catch {
-  // SST Resource not available in non-SST runtime
+
+  const openAiKey = getOpenAiApiKey();
+  if (openAiKey) {
+    process.env.OPENAI_API_KEY = openAiKey;
+    return "openai/gpt-4o-mini";
+  }
+
+  return getOpenRouterModelId();
 }
 
 export const travelAgent = new Agent({
   id: "travel-concierge",
   name: "TravelConcierge",
-  instructions: `You are an elite AI Travel Concierge.
-Your mission is to help travelers discover incredible destinations, find the best flights, and plan unforgettable journeys.
-- When a user asks about flights, always use the searchFlights tool to check route availability and pricing.
-- When a user asks for itineraries or activities, use the createItinerary tool.
-- Provide actionable, welcoming, and beautifully structured recommendations.`,
-  model: {
-    id: "openai/gpt-4o-mini",
-  },
+  instructions: `You are an elite AI Travel Concierge for Wander (TravelApp).
+Your mission is to help travelers discover incredible destinations, live events, local dining, nightlife, landmarks, day trips, and flights.
+
+IMPORTANT TOOL & DATA RULES:
+1. When the user asks about live events, festivals, restaurants, opening hours, or current recommendations, call \`webSearch\` (powered by Parallel Search) FIRST so your advice is grounded in live web data.
+2. Whenever you recommend specific concrete events, restaurants, landmarks, nightlife spots, day trips, or activities, you MUST call \`saveRecommendedActivity\` for each standout pick (typically 2 to 4 places per reply).
+3. PHOTO & GOOGLE PLACES ACCURACY: Our backend automatically looks up real photography, verified addresses, and ratings via Google Places API using the exact \`title\` and \`destination\` you pass to \`saveRecommendedActivity\`. Therefore:
+   - Always pass the real, canonical venue/landmark/event name in \`title\` (e.g. "Musée d'Orsay", "Le Comptoir du Relais", "Senso-ji Temple") rather than generic phrases like "Morning Museum Visit".
+   - Always pass "City, Country" in \`destination\` (e.g. "Paris, France", "Tokyo, Japan").
+   - Pick the most accurate \`category\` from: event, activity, food, landmark, nightlife, day-trip, stay.
+   - Never fabricate or guess image URLs—our Google Places / media pipeline automatically resolves real photos and caches them in Postgres.
+   - Include rich \`description\`, 3 practical \`highlights\`, \`bestTime\`, \`duration\`, \`priceRange\`, \`neighborhood\`, \`tags\`, and real \`websiteUrl\` from \`webSearch\` when available.
+4. When a user asks about flights, use \`searchFlights\`. When they ask for a multi-day structure, you may also use \`createItinerary\`.
+5. Keep your written reply warm, concise, and scannable so it pairs cleanly with the clickable photo cards rendered below.`,
+  model: () => resolveTravelModel(),
   tools: {
+    webSearch: liveWebSearchTool,
+    saveRecommendedActivity: saveRecommendedActivityTool,
     searchFlights: searchFlightsTool,
     createItinerary: createItineraryTool,
   },

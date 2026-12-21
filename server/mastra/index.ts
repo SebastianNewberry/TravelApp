@@ -10,3 +10,5 @@ export const mastra = new Mastra({
 export { travelAgent };
 export * from "./tools/flights";
 export * from "./tools/itinerary";
+export * from "./tools/web-search";
+export * from "./tools/activities";

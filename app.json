@@ -38,6 +38,13 @@
     ],
     "experiments": {
       "typedRoutes": true
-    }
+    },
+    "extra": {
+      "router": {},
+      "eas": {
+        "projectId": "f8501061-76b8-4bf8-ab22-102239588fa0"
+      }
+    },
+    "owner": "sebastiann1234s-team"
   }
 }

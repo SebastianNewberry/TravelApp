@@ -1,341 +1,1042 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
-  StyleSheet,
-  TextInput,
-  TouchableOpacity,
-  ScrollView,
   ActivityIndicator,
+  Alert,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
 } from 'react-native';
-import { Text, View } from '@/components/Themed';
-import { searchFlights, sendChatMessage, FlightOption } from '@/lib/api';
+import { LinearGradient } from 'expo-linear-gradient';
+import { Link, router, type Href } from 'expo-router';
+import { StatusBar } from 'expo-status-bar';
+import { SymbolView } from 'expo-symbols';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
+import { useAppTheme } from '@/components/useAppTheme';
+import { ActivityCard } from '@/components/travel/ActivityCard';
+import { DestinationCard } from '@/components/travel/DestinationCard';
+import { FlightTicketCard } from '@/components/travel/FlightTicketCard';
+import {
+  AIRPORT_LABELS,
+  FEATURED_DESTINATIONS,
+  type FeaturedDestination,
+} from '@/constants/Destinations';
+import {
+  API_BASE_URL,
+  checkBackendHealth,
+  createTrip,
+  getActivities,
+  searchFlights,
+  type FlightOption,
+  type TravelActivity,
+} from '@/lib/api';
+import { useSession } from '@/lib/auth-client';
+
+function addDaysFormatted(days: number): string {
+  const date = new Date();
+  date.setDate(date.getDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
+const DATE_PRESETS = [
+  { label: 'Next week', days: 7 },
+  { label: 'In 2 weeks', days: 14 },
+  { label: 'Next month', days: 30 },
+];
+
+const ACTIVITY_FILTERS = [
+  { key: 'all', label: 'All' },
+  { key: 'event', label: 'Events' },
+  { key: 'activity', label: 'Activities' },
+  { key: 'food', label: 'Food' },
+  { key: 'landmark', label: 'Landmarks' },
+  { key: 'day-trip', label: 'Day Trips' },
+] as const;
 
 export default function ExploreScreen() {
+  const insets = useSafeAreaInsets();
+  const { colors } = useAppTheme();
+  const { data: session } = useSession();
+
   const [origin, setOrigin] = useState('JFK');
   const [destination, setDestination] = useState('CDG');
-  const [departureDate, setDepartureDate] = useState('2026-10-15');
-  const [flights, setFlights] = useState<FlightOption[]>([]);
-  const [loadingFlights, setLoadingFlights] = useState(false);
+  const [departureDate, setDepartureDate] = useState(() => addDaysFormatted(14));
+  const [passengers, setPassengers] = useState(1);
 
-  // AI Concierge Chat state
-  const [aiPrompt, setAiPrompt] = useState('');
-  const [aiReply, setAiReply] = useState<string | null>(null);
-  const [loadingAi, setLoadingAi] = useState(false);
+  const [flights, setFlights] = useState<FlightOption[]>([]);
+  const [sortBy, setSortBy] = useState<'price' | 'stops'>('price');
+  const [loadingFlights, setLoadingFlights] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [savedFlightIds, setSavedFlightIds] = useState<Record<string, boolean>>({});
+  const [selectedDest, setSelectedDest] = useState<FeaturedDestination>(
+    FEATURED_DESTINATIONS[0],
+  );
+  const [apiOnline, setApiOnline] = useState<boolean | null>(null);
+  const [activities, setActivities] = useState<TravelActivity[]>([]);
+  const [loadingActivities, setLoadingActivities] = useState(true);
+  const [activityCategory, setActivityCategory] = useState<string>('all');
+  const [filterBySelectedCity, setFilterBySelectedCity] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    checkBackendHealth().then((res) => {
+      if (active) setApiOnline(res.ok);
+    });
+    getActivities()
+      .then((res) => {
+        if (active) {
+          setActivities(res.activities);
+          setLoadingActivities(false);
+        }
+      })
+      .catch(() => {
+        if (active) setLoadingActivities(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const visibleActivities = useMemo(() => {
+    return activities.filter((item) => {
+      if (activityCategory !== 'all' && item.category !== activityCategory) {
+        return false;
+      }
+      if (
+        filterBySelectedCity &&
+        !item.destination.toLowerCase().includes(selectedDest.city.toLowerCase())
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [activities, activityCategory, filterBySelectedCity, selectedDest.city]);
+
+  const sortedFlights = useMemo(() => {
+    const copy = [...flights];
+    if (sortBy === 'price') {
+      copy.sort((a, b) => a.price - b.price);
+    } else {
+      copy.sort((a, b) => {
+        const aNonstop = a.stops.toLowerCase().includes('nonstop') ? 0 : 1;
+        const bNonstop = b.stops.toLowerCase().includes('nonstop') ? 0 : 1;
+        return aNonstop - bNonstop || a.price - b.price;
+      });
+    }
+    return copy;
+  }, [flights, sortBy]);
+
+  const lowestPrice = useMemo(() => {
+    if (flights.length === 0) return null;
+    return Math.min(...flights.map((f) => f.price));
+  }, [flights]);
+
+  const handleSwapAirports = () => {
+    setOrigin(destination);
+    setDestination(origin);
+  };
+
+  const handleSelectDestination = (dest: FeaturedDestination) => {
+    setSelectedDest(dest);
+    setDestination(dest.code);
+  };
 
   const handleFlightSearch = async () => {
-    if (!origin || !destination || !departureDate) return;
+    const cleanOrigin = origin.trim().toUpperCase();
+    const cleanDest = destination.trim().toUpperCase();
+    const cleanDate = departureDate.trim();
+    if (!cleanOrigin || !cleanDest || !cleanDate) {
+      setErrorMessage('Enter an origin, destination, and departure date.');
+      return;
+    }
+
     setLoadingFlights(true);
+    setErrorMessage(null);
     try {
       const data = await searchFlights({
-        origin,
-        destination,
-        departureDate,
-        passengers: 1,
+        origin: cleanOrigin,
+        destination: cleanDest,
+        departureDate: cleanDate,
+        passengers,
       });
       setFlights(data.flights);
+      setApiOnline(true);
     } catch (err: any) {
-      console.warn('Flight search error:', err.message);
+      setApiOnline(false);
+      setErrorMessage(err?.message || `Could not reach ${API_BASE_URL}`);
     } finally {
       setLoadingFlights(false);
     }
   };
 
-  const handleAiChat = async () => {
-    if (!aiPrompt.trim()) return;
-    setLoadingAi(true);
+  const handleSaveFlightAsTrip = async (flight: FlightOption) => {
+    if (!session?.user) {
+      Alert.alert(
+        'Sign in to save trips',
+        'Sign in on the My Trips tab to sync saved flights and itineraries to your account.',
+        [
+          { text: 'Not now', style: 'cancel' },
+          { text: 'Go to My Trips', onPress: () => router.push('/(tabs)/two') },
+        ],
+      );
+      return;
+    }
+
     try {
-      const response = await sendChatMessage({
-        message: aiPrompt,
-        destination,
+      const city = AIRPORT_LABELS[flight.destination] || flight.destination;
+      await createTrip({
+        title: `${flight.origin} → ${city} Trip`,
+        destination: `${city} (${flight.destination})`,
+        startDate: departureDate,
+        budget: flight.price * flight.passengers,
+        notes: `${flight.airline} ${flight.flightNumber} · ${flight.duration} (${flight.stops}) · $${flight.price}/traveler`,
       });
-      setAiReply(response.reply);
-      setAiPrompt('');
+      setSavedFlightIds((prev) => ({ ...prev, [flight.id]: true }));
     } catch (err: any) {
-      console.warn('AI chat error:', err.message);
-    } finally {
-      setLoadingAi(false);
+      Alert.alert('Could not save trip', err?.message || 'Please try again.');
     }
   };
 
+  const handleAskConciergeAboutDest = () => {
+    router.push({
+      pathname: './concierge',
+      params: {
+        destination: selectedDest.city,
+        prompt: selectedDest.conciergePrompt,
+      },
+    });
+  };
+
   return (
-    <ScrollView style={styles.scrollContainer} contentContainerStyle={styles.contentContainer}>
-      {/* Hero Header */}
-      <View style={styles.header}>
-        <Text style={styles.title}>Plan Your Next Journey</Text>
-        <Text style={styles.subtitle}>
-          AI-powered travel recommendations and live flight discovery
-        </Text>
-      </View>
+    <View style={[styles.screen, { backgroundColor: colors.background }]}>
+      <StatusBar style="light" />
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={[
+          styles.scrollContent,
+          { paddingBottom: Math.max(insets.bottom, 20) + 28 },
+        ]}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled">
+        {/* Atmospheric Editorial Hero */}
+        <LinearGradient
+          colors={colors.heroGradient}
+          start={{ x: 0, y: 0 }}
+          end={{ x: 1, y: 1 }}
+          style={[styles.hero, { paddingTop: insets.top + 14 }]}>
+          <View style={styles.heroOrb} pointerEvents="none" />
 
-      {/* Flight Search Card */}
-      <View style={styles.card}>
-        <Text style={styles.cardTitle}>Find Flights</Text>
-        <View style={styles.inputRow}>
-          <View style={styles.inputGroup}>
-            <Text style={styles.inputLabel}>Origin</Text>
-            <TextInput
-              style={styles.input}
-              value={origin}
-              onChangeText={setOrigin}
-              placeholder="e.g. JFK"
-              placeholderTextColor="#888"
-              autoCapitalize="characters"
-            />
-          </View>
-          <View style={styles.inputGroup}>
-            <Text style={styles.inputLabel}>Destination</Text>
-            <TextInput
-              style={styles.input}
-              value={destination}
-              onChangeText={setDestination}
-              placeholder="e.g. CDG"
-              placeholderTextColor="#888"
-              autoCapitalize="characters"
-            />
-          </View>
-        </View>
-
-        <View style={styles.inputGroupFull}>
-          <Text style={styles.inputLabel}>Departure Date</Text>
-          <TextInput
-            style={styles.input}
-            value={departureDate}
-            onChangeText={setDepartureDate}
-            placeholder="YYYY-MM-DD"
-            placeholderTextColor="#888"
-          />
-        </View>
-
-        <TouchableOpacity
-          style={styles.searchButton}
-          onPress={handleFlightSearch}
-          disabled={loadingFlights}>
-          {loadingFlights ? (
-            <ActivityIndicator color="#fff" />
-          ) : (
-            <Text style={styles.searchButtonText}>Search Flights</Text>
-          )}
-        </TouchableOpacity>
-      </View>
-
-      {/* Flight Results */}
-      {flights.length > 0 && (
-        <View style={styles.resultsContainer}>
-          <Text style={styles.sectionTitle}>Available Flights ({flights.length})</Text>
-          {flights.map((flight) => (
-            <View key={flight.id} style={styles.flightCard}>
-              <View style={styles.flightHeader}>
-                <Text style={styles.airlineName}>{flight.airline}</Text>
-                <Text style={styles.flightPrice}>${flight.price}</Text>
-              </View>
-              <View style={styles.flightRoute}>
-                <Text style={styles.routeCode}>{flight.origin}</Text>
-                <Text style={styles.routeDivider}>➔ {flight.duration} ({flight.stops}) ➔</Text>
-                <Text style={styles.routeCode}>{flight.destination}</Text>
-              </View>
-              <Text style={styles.flightNumber}>{flight.flightNumber}</Text>
+          <View style={styles.heroTopBar}>
+            <View style={styles.brandBadge}>
+              <SymbolView
+                name={{ ios: 'globe.americas.fill', android: 'public', web: 'public' }}
+                size={15}
+                tintColor="#FFFFFF"
+              />
+              <Text style={styles.brandText}>WANDER</Text>
             </View>
-          ))}
-        </View>
-      )}
 
-      {/* AI Travel Concierge Card */}
-      <View style={styles.card}>
-        <Text style={styles.cardTitle}>AI Travel Concierge</Text>
-        <Text style={styles.aiSubtitle}>
-          Ask for personalized itineraries, flight tips, or local gems.
-        </Text>
-
-        <TextInput
-          style={[styles.input, styles.textArea]}
-          value={aiPrompt}
-          onChangeText={setAiPrompt}
-          placeholder="e.g. Best 3-day walking itinerary in Paris with cozy cafes?"
-          placeholderTextColor="#888"
-          multiline
-          numberOfLines={3}
-        />
-
-        <TouchableOpacity
-          style={[styles.searchButton, styles.aiButton]}
-          onPress={handleAiChat}
-          disabled={loadingAi}>
-          {loadingAi ? (
-            <ActivityIndicator color="#fff" />
-          ) : (
-            <Text style={styles.searchButtonText}>Ask AI Concierge</Text>
-          )}
-        </TouchableOpacity>
-
-        {aiReply && (
-          <View style={styles.aiReplyBox}>
-            <Text style={styles.aiReplyTitle}>AI Suggestion:</Text>
-            <Text style={styles.aiReplyText}>{aiReply}</Text>
+            <Link href="/modal" asChild>
+              <Pressable
+                style={({ pressed }) => [
+                  styles.statusChip,
+                  pressed && { opacity: 0.75 },
+                ]}>
+                <View
+                  style={[
+                    styles.statusDot,
+                    {
+                      backgroundColor:
+                        apiOnline === true
+                          ? '#34D399'
+                          : apiOnline === false
+                            ? '#F87171'
+                            : '#FBBF24',
+                    },
+                  ]}
+                />
+                <Text style={styles.statusChipText}>
+                  {apiOnline === true
+                    ? 'API Live'
+                    : apiOnline === false
+                      ? 'API Offline'
+                      : 'Checking…'}
+                </Text>
+                <SymbolView
+                  name={{ ios: 'slider.horizontal.3', android: 'tune', web: 'tune' }}
+                  size={13}
+                  tintColor="rgba(255,255,255,0.85)"
+                />
+              </Pressable>
+            </Link>
           </View>
-        )}
-      </View>
-    </ScrollView>
+
+          <Text style={styles.heroTitle}>Where to next?</Text>
+          <Text style={styles.heroSubtitle}>
+            Compare fares, discover destinations, and build itineraries with your AI concierge.
+          </Text>
+        </LinearGradient>
+
+        {/* Floating Flight Search Card */}
+        <View style={styles.mainPadding}>
+          <View
+            style={[
+              styles.searchCard,
+              {
+                backgroundColor: colors.surface,
+                borderColor: colors.border,
+              },
+            ]}>
+            {/* Route Inputs + Swap */}
+            <View style={styles.routeInputRow}>
+              <View
+                style={[
+                  styles.airportBox,
+                  { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
+                ]}>
+                <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>FROM</Text>
+                <TextInput
+                  style={[styles.airportInput, { color: colors.text }]}
+                  value={origin}
+                  onChangeText={(v) => setOrigin(v.toUpperCase())}
+                  placeholder="JFK"
+                  placeholderTextColor={colors.textMuted}
+                  autoCapitalize="characters"
+                  maxLength={4}
+                />
+                <Text style={[styles.airportHint, { color: colors.textSecondary }]} numberOfLines={1}>
+                  {AIRPORT_LABELS[origin.toUpperCase()] || 'Departure'}
+                </Text>
+              </View>
+
+              <Pressable
+                onPress={handleSwapAirports}
+                accessibilityLabel="Swap origin and destination"
+                style={({ pressed }) => [
+                  styles.swapButton,
+                  {
+                    backgroundColor: colors.tint,
+                    borderColor: colors.surface,
+                    transform: [{ scale: pressed ? 0.92 : 1 }],
+                  },
+                ]}>
+                <SymbolView
+                  name={{
+                    ios: 'arrow.left.arrow.right',
+                    android: 'swap_horiz',
+                    web: 'swap_horiz',
+                  }}
+                  size={16}
+                  tintColor={colors.tintText}
+                />
+              </Pressable>
+
+              <View
+                style={[
+                  styles.airportBox,
+                  { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
+                ]}>
+                <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>TO</Text>
+                <TextInput
+                  style={[styles.airportInput, { color: colors.text }]}
+                  value={destination}
+                  onChangeText={(v) => setDestination(v.toUpperCase())}
+                  placeholder="CDG"
+                  placeholderTextColor={colors.textMuted}
+                  autoCapitalize="characters"
+                  maxLength={4}
+                />
+                <Text style={[styles.airportHint, { color: colors.textSecondary }]} numberOfLines={1}>
+                  {AIRPORT_LABELS[destination.toUpperCase()] || 'Arrival'}
+                </Text>
+              </View>
+            </View>
+
+            {/* Date + Passengers Row */}
+            <View style={styles.secondaryRow}>
+              <View
+                style={[
+                  styles.dateBox,
+                  { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
+                ]}>
+                <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>DEPARTURE</Text>
+                <TextInput
+                  style={[styles.dateInput, { color: colors.text }]}
+                  value={departureDate}
+                  onChangeText={setDepartureDate}
+                  placeholder="YYYY-MM-DD"
+                  placeholderTextColor={colors.textMuted}
+                />
+              </View>
+
+              <View
+                style={[
+                  styles.stepperBox,
+                  { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
+                ]}>
+                <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>TRAVELERS</Text>
+                <View style={styles.stepperRow}>
+                  <Pressable
+                    onPress={() => setPassengers((p) => Math.max(1, p - 1))}
+                    style={[styles.stepBtn, { backgroundColor: colors.surface }]}>
+                    <Text style={[styles.stepBtnText, { color: colors.text }]}>−</Text>
+                  </Pressable>
+                  <Text style={[styles.stepValue, { color: colors.text }]}>{passengers}</Text>
+                  <Pressable
+                    onPress={() => setPassengers((p) => Math.min(9, p + 1))}
+                    style={[styles.stepBtn, { backgroundColor: colors.surface }]}>
+                    <Text style={[styles.stepBtnText, { color: colors.text }]}>+</Text>
+                  </Pressable>
+                </View>
+              </View>
+            </View>
+
+            {/* Quick Date Chips */}
+            <View style={styles.datePresetRow}>
+              {DATE_PRESETS.map((preset) => {
+                const value = addDaysFormatted(preset.days);
+                const active = departureDate === value;
+                return (
+                  <Pressable
+                    key={preset.label}
+                    onPress={() => setDepartureDate(value)}
+                    style={[
+                      styles.presetChip,
+                      {
+                        backgroundColor: active ? colors.tintSoft : colors.surfaceSubtle,
+                        borderColor: active ? colors.tint : 'transparent',
+                      },
+                    ]}>
+                    <Text
+                      style={[
+                        styles.presetText,
+                        { color: active ? colors.tint : colors.textSecondary },
+                      ]}>
+                      {preset.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {/* Primary Search CTA */}
+            <Pressable
+              onPress={handleFlightSearch}
+              disabled={loadingFlights}
+              style={({ pressed }) => [
+                styles.primaryButton,
+                {
+                  backgroundColor: colors.tint,
+                  opacity: pressed || loadingFlights ? 0.85 : 1,
+                },
+              ]}>
+              {loadingFlights ? (
+                <ActivityIndicator color={colors.tintText} />
+              ) : (
+                <>
+                  <SymbolView
+                    name={{ ios: 'magnifyingglass', android: 'search', web: 'search' }}
+                    size={17}
+                    tintColor={colors.tintText}
+                  />
+                  <Text style={[styles.primaryButtonText, { color: colors.tintText }]}>
+                    Search Flights
+                  </Text>
+                </>
+              )}
+            </Pressable>
+          </View>
+
+          {/* Error Feedback */}
+          {errorMessage && (
+            <View
+              style={[
+                styles.errorCard,
+                { backgroundColor: colors.dangerSoft, borderColor: colors.danger },
+              ]}>
+              <View style={styles.errorTextWrap}>
+                <Text style={[styles.errorTitle, { color: colors.danger }]}>
+                  Couldn&apos;t reach travel API
+                </Text>
+                <Text style={[styles.errorBody, { color: colors.textSecondary }]}>
+                  {errorMessage}
+                </Text>
+              </View>
+              <Link href="/modal" asChild>
+                <Pressable
+                  style={[styles.errorAction, { backgroundColor: colors.surface }]}>
+                  <Text style={[styles.errorActionText, { color: colors.danger }]}>
+                    Inspect
+                  </Text>
+                </Pressable>
+              </Link>
+            </View>
+          )}
+
+          {/* Flight Results */}
+          {sortedFlights.length > 0 && (
+            <View style={styles.sectionBlock}>
+              <View style={styles.sectionHeaderRow}>
+                <View>
+                  <Text style={[styles.sectionTitle, { color: colors.text }]}>
+                    {origin.toUpperCase()} → {destination.toUpperCase()}
+                  </Text>
+                  <Text style={[styles.sectionCaption, { color: colors.textMuted }]}>
+                    {sortedFlights.length} flights found for {departureDate}
+                  </Text>
+                </View>
+
+                <View
+                  style={[
+                    styles.sortToggle,
+                    { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
+                  ]}>
+                  {(['price', 'stops'] as const).map((mode) => (
+                    <Pressable
+                      key={mode}
+                      onPress={() => setSortBy(mode)}
+                      style={[
+                        styles.sortBtn,
+                        sortBy === mode && { backgroundColor: colors.surface },
+                      ]}>
+                      <Text
+                        style={[
+                          styles.sortText,
+                          {
+                            color:
+                              sortBy === mode ? colors.text : colors.textMuted,
+                          },
+                        ]}>
+                        {mode === 'price' ? 'Cheapest' : 'Nonstop'}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              </View>
+
+              {sortedFlights.map((flight) => (
+                <FlightTicketCard
+                  key={flight.id}
+                  flight={flight}
+                  isBestDeal={lowestPrice !== null && flight.price === lowestPrice}
+                  saved={Boolean(savedFlightIds[flight.id])}
+                  onSaveTrip={handleSaveFlightAsTrip}
+                />
+              ))}
+            </View>
+          )}
+        </View>
+
+        {/* Featured Destinations Carousel */}
+        <View style={styles.carouselSection}>
+          <View style={[styles.sectionHeaderRow, styles.mainPadding]}>
+            <View>
+              <Text style={[styles.sectionTitle, { color: colors.text }]}>
+                Curated Escapes
+              </Text>
+              <Text style={[styles.sectionCaption, { color: colors.textMuted }]}>
+                Tap a destination to pre-fill your route
+              </Text>
+            </View>
+          </View>
+
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.carouselList}>
+            {FEATURED_DESTINATIONS.map((dest) => (
+              <DestinationCard
+                key={dest.id}
+                destination={dest}
+                selected={destination.toUpperCase() === dest.code}
+                onPress={handleSelectDestination}
+              />
+            ))}
+          </ScrollView>
+        </View>
+
+        {/* AI Concierge Spotlight Banner */}
+        <View style={styles.mainPadding}>
+          <Pressable
+            onPress={handleAskConciergeAboutDest}
+            style={({ pressed }) => [
+              styles.conciergeBanner,
+              {
+                backgroundColor: colors.surface,
+                borderColor: colors.border,
+                opacity: pressed ? 0.9 : 1,
+              },
+            ]}>
+            <View style={[styles.conciergeIconWrap, { backgroundColor: colors.accentSoft }]}>
+              <SymbolView
+                name={{ ios: 'sparkles', android: 'auto_awesome', web: 'auto_awesome' }}
+                size={20}
+                tintColor={colors.accent}
+              />
+            </View>
+            <View style={styles.conciergeCopy}>
+              <Text style={[styles.conciergeTitle, { color: colors.text }]}>
+                Plan {selectedDest.city} with AI Concierge
+              </Text>
+              <Text style={[styles.conciergeSubtitle, { color: colors.textSecondary }]}>
+                Get a tailored day-by-day itinerary, dining picks, and clickable event cards.
+              </Text>
+            </View>
+            <SymbolView
+              name={{ ios: 'chevron.right', android: 'chevron_right', web: 'chevron_right' }}
+              size={16}
+              tintColor={colors.textMuted}
+            />
+          </Pressable>
+
+          {/* Postgres-backed Events & Experiences Feed */}
+          <View style={styles.experiencesSection}>
+            <View style={styles.sectionHeaderRow}>
+              <View>
+                <Text style={[styles.sectionTitle, { color: colors.text }]}>
+                  Events &amp; Experiences
+                </Text>
+                <Text style={[styles.sectionCaption, { color: colors.textMuted }]}>
+                  Tap any card for photos, live web info &amp; trip saving
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => setFilterBySelectedCity((v) => !v)}
+                style={[
+                  styles.cityFilterPill,
+                  {
+                    backgroundColor: filterBySelectedCity
+                      ? colors.tintSoft
+                      : colors.surfaceSubtle,
+                    borderColor: filterBySelectedCity ? colors.tint : colors.border,
+                  },
+                ]}>
+                <Text
+                  style={[
+                    styles.cityFilterText,
+                    {
+                      color: filterBySelectedCity ? colors.tint : colors.textSecondary,
+                    },
+                  ]}>
+                  {filterBySelectedCity ? `${selectedDest.city} only` : 'All Cities'}
+                </Text>
+              </Pressable>
+            </View>
+
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.categoryFilterRow}>
+              {ACTIVITY_FILTERS.map((f) => {
+                const active = activityCategory === f.key;
+                return (
+                  <Pressable
+                    key={f.key}
+                    onPress={() => setActivityCategory(f.key)}
+                    style={[
+                      styles.categoryChip,
+                      {
+                        backgroundColor: active ? colors.tint : colors.surface,
+                        borderColor: active ? colors.tint : colors.border,
+                      },
+                    ]}>
+                    <Text
+                      style={[
+                        styles.categoryChipText,
+                        { color: active ? colors.tintText : colors.textSecondary },
+                      ]}>
+                      {f.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+
+            {loadingActivities ? (
+              <ActivityIndicator style={{ marginVertical: 24 }} color={colors.tint} />
+            ) : visibleActivities.length === 0 ? (
+              <View
+                style={[
+                  styles.emptyActivitiesCard,
+                  { backgroundColor: colors.surface, borderColor: colors.border },
+                ]}>
+                <Text style={[styles.emptyActivitiesTitle, { color: colors.text }]}>
+                  No matching experiences yet
+                </Text>
+                <Text style={[styles.emptyActivitiesSub, { color: colors.textSecondary }]}>
+                  Ask the AI Concierge for recommendations in {selectedDest.city} — every spot it suggests automatically saves here!
+                </Text>
+              </View>
+            ) : (
+              visibleActivities.map((item) => (
+                <ActivityCard
+                  key={item.id}
+                  activity={item}
+                  variant="featured"
+                  onPress={(act) =>
+                    router.push(`/activity/${encodeURIComponent(act.id)}` as Href)
+                  }
+                />
+              ))
+            )}
+          </View>
+        </View>
+      </ScrollView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  scrollContainer: {
+  screen: {
     flex: 1,
   },
-  contentContainer: {
-    padding: 20,
-    paddingBottom: 40,
+  scroll: {
+    flex: 1,
   },
-  header: {
-    marginBottom: 20,
+  scrollContent: {
+    flexGrow: 1,
   },
-  title: {
-    fontSize: 26,
-    fontWeight: 'bold',
+  hero: {
+    paddingHorizontal: 20,
+    paddingBottom: 62,
+    borderBottomLeftRadius: 30,
+    borderBottomRightRadius: 30,
+    overflow: 'hidden',
   },
-  subtitle: {
-    fontSize: 14,
-    color: '#888',
-    marginTop: 4,
+  heroOrb: {
+    position: 'absolute',
+    width: 240,
+    height: 240,
+    borderRadius: 120,
+    backgroundColor: 'rgba(255,255,255,0.07)',
+    top: -70,
+    right: -60,
   },
-  card: {
-    backgroundColor: '#1E293B',
-    borderRadius: 16,
-    padding: 20,
-    marginBottom: 20,
-    borderWidth: 1,
-    borderColor: '#334155',
-  },
-  cardTitle: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: '#F8FAFC',
-    marginBottom: 12,
-  },
-  aiSubtitle: {
-    fontSize: 13,
-    color: '#94A3B8',
-    marginBottom: 12,
-  },
-  inputRow: {
+  heroTopBar: {
     flexDirection: 'row',
-    gap: 12,
-    marginBottom: 12,
-    backgroundColor: 'transparent',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 20,
   },
-  inputGroup: {
-    flex: 1,
-    backgroundColor: 'transparent',
+  brandBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
   },
-  inputGroupFull: {
-    marginBottom: 16,
-    backgroundColor: 'transparent',
+  brandText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '800',
+    letterSpacing: 2.2,
   },
-  inputLabel: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: '#94A3B8',
-    marginBottom: 6,
+  statusChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: 'rgba(255,255,255,0.14)',
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
   },
-  input: {
-    backgroundColor: '#0F172A',
-    color: '#F8FAFC',
-    borderRadius: 10,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    fontSize: 15,
+  statusDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  statusChipText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  heroTitle: {
+    color: '#FFFFFF',
+    fontSize: 32,
+    fontWeight: '800',
+    letterSpacing: -0.8,
+  },
+  heroSubtitle: {
+    color: 'rgba(255,255,255,0.82)',
+    fontSize: 14,
+    lineHeight: 20,
+    marginTop: 6,
+    maxWidth: 330,
+  },
+  mainPadding: {
+    paddingHorizontal: 20,
+  },
+  searchCard: {
+    marginTop: -38,
+    borderRadius: 24,
     borderWidth: 1,
-    borderColor: '#334155',
+    padding: 16,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 10 },
+    shadowOpacity: 0.1,
+    shadowRadius: 22,
+    elevation: 8,
   },
-  textArea: {
-    minHeight: 70,
-    textAlignVertical: 'top',
+  routeInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginBottom: 12,
+  },
+  airportBox: {
+    flex: 1,
+    borderRadius: 16,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  fieldLabel: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.9,
+    marginBottom: 2,
+  },
+  airportInput: {
+    fontSize: 22,
+    fontWeight: '800',
+    letterSpacing: 0.8,
+    paddingVertical: 0,
+  },
+  airportHint: {
+    fontSize: 12,
+    fontWeight: '500',
+    marginTop: 2,
+  },
+  swapButton: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginHorizontal: -18,
+    zIndex: 2,
+    borderWidth: 3,
+  },
+  secondaryRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginBottom: 12,
+  },
+  dateBox: {
+    flex: 1.35,
+    borderRadius: 16,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  dateInput: {
+    fontSize: 15,
+    fontWeight: '700',
+    paddingVertical: 2,
+  },
+  stepperBox: {
+    flex: 1,
+    borderRadius: 16,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  stepperRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 2,
+  },
+  stepBtn: {
+    width: 26,
+    height: 26,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stepBtnText: {
+    fontSize: 16,
+    fontWeight: '700',
+    lineHeight: 18,
+  },
+  stepValue: {
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  datePresetRow: {
+    flexDirection: 'row',
+    gap: 8,
     marginBottom: 14,
   },
-  searchButton: {
-    backgroundColor: '#2563EB',
-    borderRadius: 10,
-    paddingVertical: 14,
+  presetChip: {
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  presetText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  primaryButton: {
+    flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    borderRadius: 16,
+    paddingVertical: 15,
   },
-  aiButton: {
-    backgroundColor: '#7C3AED',
-  },
-  searchButtonText: {
-    color: '#FFFFFF',
-    fontWeight: '700',
+  primaryButtonText: {
     fontSize: 15,
+    fontWeight: '800',
+    letterSpacing: 0.2,
   },
-  resultsContainer: {
-    marginBottom: 24,
-    backgroundColor: 'transparent',
+  errorCard: {
+    marginTop: 14,
+    borderRadius: 16,
+    borderWidth: 1,
+    padding: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  errorTextWrap: {
+    flex: 1,
+  },
+  errorTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  errorBody: {
+    fontSize: 12,
+    marginTop: 2,
+    lineHeight: 17,
+  },
+  errorAction: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+  },
+  errorActionText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  sectionBlock: {
+    marginTop: 26,
+  },
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 14,
   },
   sectionTitle: {
-    fontSize: 18,
-    fontWeight: '700',
-    marginBottom: 12,
-  },
-  flightCard: {
-    backgroundColor: '#1E293B',
-    borderRadius: 12,
-    padding: 16,
-    marginBottom: 10,
-    borderWidth: 1,
-    borderColor: '#334155',
-  },
-  flightHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 8,
-    backgroundColor: 'transparent',
-  },
-  airlineName: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#F8FAFC',
-  },
-  flightPrice: {
     fontSize: 20,
-    fontWeight: 'bold',
-    color: '#34D399',
+    fontWeight: '800',
+    letterSpacing: -0.4,
   },
-  flightRoute: {
+  sectionCaption: {
+    fontSize: 13,
+    marginTop: 2,
+  },
+  sortToggle: {
+    flexDirection: 'row',
+    padding: 3,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  sortBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 9,
+  },
+  sortText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  carouselSection: {
+    marginTop: 28,
+  },
+  carouselList: {
+    paddingLeft: 20,
+    paddingRight: 6,
+    paddingVertical: 4,
+  },
+  conciergeBanner: {
+    marginTop: 24,
+    borderRadius: 20,
+    borderWidth: 1,
+    padding: 16,
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: 'transparent',
-    marginBottom: 6,
+    gap: 14,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.05,
+    shadowRadius: 12,
+    elevation: 2,
   },
-  routeCode: {
-    fontSize: 16,
-    fontWeight: 'bold',
-    color: '#93C5FD',
+  conciergeIconWrap: {
+    width: 44,
+    height: 44,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  routeDivider: {
-    fontSize: 12,
-    color: '#64748B',
+  conciergeCopy: {
+    flex: 1,
   },
-  flightNumber: {
-    fontSize: 12,
-    color: '#64748B',
-  },
-  aiReplyBox: {
-    marginTop: 16,
-    padding: 14,
-    backgroundColor: '#0F172A',
-    borderRadius: 10,
-    borderLeftWidth: 4,
-    borderLeftColor: '#7C3AED',
-  },
-  aiReplyTitle: {
-    fontSize: 13,
+  conciergeTitle: {
+    fontSize: 15,
     fontWeight: '700',
-    color: '#C084FC',
+  },
+  conciergeSubtitle: {
+    fontSize: 12,
+    lineHeight: 17,
+    marginTop: 2,
+  },
+  experiencesSection: {
+    marginTop: 28,
+  },
+  cityFilterPill: {
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  cityFilterText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  categoryFilterRow: {
+    gap: 8,
+    marginBottom: 14,
+  },
+  categoryChip: {
+    paddingHorizontal: 13,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  categoryChipText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  emptyActivitiesCard: {
+    borderRadius: 18,
+    borderWidth: 1,
+    padding: 20,
+    alignItems: 'center',
+  },
+  emptyActivitiesTitle: {
+    fontSize: 15,
+    fontWeight: '700',
     marginBottom: 4,
   },
-  aiReplyText: {
-    fontSize: 14,
-    color: '#E2E8F0',
-    lineHeight: 20,
+  emptyActivitiesSub: {
+    fontSize: 12,
+    textAlign: 'center',
+    lineHeight: 18,
   },
 });

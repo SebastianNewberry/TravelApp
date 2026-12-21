@@ -3,6 +3,7 @@ import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { expo } from "@better-auth/expo";
 import { Resource } from "sst";
 import { db } from "./db";
+import { TRUSTED_ORIGINS } from "./services/cors";
 
 const getSecret = (): string => {
   try {
@@ -28,16 +29,27 @@ const getBaseUrl = (): string | undefined => {
 
 const authSecret = getSecret();
 const authUrl = getBaseUrl();
+const isHttps = Boolean(authUrl?.startsWith("https://"));
 
 export const auth = betterAuth({
   secret: authSecret,
   baseURL: authUrl,
+  trustedOrigins: [...TRUSTED_ORIGINS, "http://192.168.*:*"],
   database: drizzleAdapter(db, {
     provider: "pg",
   }),
   emailAndPassword: {
     enabled: true,
   },
+  // Cross-site cookies (CloudFront web -> Lambda Function URL) require SameSite=None + Secure on HTTPS
+  advanced: isHttps
+    ? {
+        defaultCookieAttributes: {
+          sameSite: "none",
+          secure: true,
+        },
+      }
+    : undefined,
   plugins: [
     expo(),
   ],
