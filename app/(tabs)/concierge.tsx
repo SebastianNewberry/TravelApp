@@ -44,7 +44,7 @@ export default function ConciergeScreen() {
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useAppTheme();
   const params = useLocalSearchParams<{ destination?: string; prompt?: string }>();
-  const scrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
 
   const [destination, setDestination] = useState('Paris');
   const [input, setInput] = useState('');
