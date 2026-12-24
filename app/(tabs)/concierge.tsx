@@ -19,10 +19,15 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useAppTheme } from '@/components/useAppTheme';
 import { ActivityCard } from '@/components/travel/ActivityCard';
+import { ConciergeMarkdown } from '@/components/travel/ConciergeMarkdown';
+import {
+  ConciergeThinking,
+  type ThinkingStep,
+} from '@/components/travel/ConciergeThinking';
 import { CONCIERGE_STARTERS } from '@/constants/Destinations';
 import {
   checkAiBackendHealth,
-  sendChatMessage,
+  sendChatMessageStream,
   type TravelActivity,
   type WebSource,
 } from '@/lib/api';
@@ -35,6 +40,10 @@ interface ChatBubble {
   activities?: TravelActivity[];
   webSources?: WebSource[];
   suggestedActions?: { label: string; action: string }[];
+  thinkingSteps?: ThinkingStep[];
+  thinkingStatus?: string;
+  reasoning?: string;
+  streaming?: boolean;
   isError?: boolean;
 }
 
@@ -45,12 +54,34 @@ export default function ConciergeScreen() {
   const { colors, isDark } = useAppTheme();
   const params = useLocalSearchParams<{ destination?: string; prompt?: string }>();
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const messageIdRef = useRef(0);
 
-  const [destination, setDestination] = useState('Paris');
-  const [input, setInput] = useState('');
+  const [destination, setDestination] = useState(params.destination || 'Paris');
+  const [input, setInput] = useState(params.prompt || '');
+  const [appliedParams, setAppliedParams] = useState({
+    destination: params.destination,
+    prompt: params.prompt,
+  });
   const [messages, setMessages] = useState<ChatBubble[]>([]);
   const [sending, setSending] = useState(false);
   const [engineLabel, setEngineLabel] = useState('OpenRouter AI · Mastra');
+
+  if (
+    params.destination !== appliedParams.destination ||
+    params.prompt !== appliedParams.prompt
+  ) {
+    setAppliedParams({
+      destination: params.destination,
+      prompt: params.prompt,
+    });
+    if (params.destination) setDestination(params.destination);
+    if (params.prompt) setInput(params.prompt);
+  }
+
+  const nextMessageId = (prefix: string) => {
+    messageIdRef.current += 1;
+    return `${prefix}-${messageIdRef.current}`;
+  };
 
   useEffect(() => {
     let active = true;
@@ -67,15 +98,6 @@ export default function ConciergeScreen() {
       active = false;
     };
   }, []);
-
-  useEffect(() => {
-    if (params.destination) {
-      setDestination(params.destination);
-    }
-    if (params.prompt) {
-      setInput(params.prompt);
-    }
-  }, [params.destination, params.prompt]);
 
   const scrollToEnd = () => {
     requestAnimationFrame(() => {
@@ -103,44 +125,119 @@ export default function ConciergeScreen() {
     if (overrideDest) setDestination(overrideDest);
 
     const userMsg: ChatBubble = {
-      id: `user-${Date.now()}`,
+      id: nextMessageId('user'),
       role: 'user',
       content: text,
       timestamp: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
     };
 
-    setMessages((prev) => [...prev, userMsg]);
+    const assistantId = nextMessageId('ai');
+    const assistantMsg: ChatBubble = {
+      id: assistantId,
+      role: 'assistant',
+      content: '',
+      timestamp: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+      thinkingSteps: [],
+      thinkingStatus: `Planning ${activeDest}…`,
+      streaming: true,
+    };
+
+    setMessages((prev) => [...prev, userMsg, assistantMsg]);
     if (!overrideText) setInput('');
     setSending(true);
     scrollToEnd();
 
-    try {
-      const response = await sendChatMessage({
-        message: text,
-        destination: activeDest === 'Anywhere' ? undefined : activeDest,
-      });
+    const updateAssistant = (patch: Partial<ChatBubble> | ((current: ChatBubble) => ChatBubble)) => {
+      setMessages((prev) =>
+        prev.map((msg) => {
+          if (msg.id !== assistantId) return msg;
+          return typeof patch === 'function' ? patch(msg) : { ...msg, ...patch };
+        }),
+      );
+      scrollToEnd();
+    };
 
-      const assistantMsg: ChatBubble = {
-        id: `ai-${Date.now()}`,
-        role: 'assistant',
+    try {
+      const response = await sendChatMessageStream(
+        {
+          message: text,
+          destination: activeDest === 'Anywhere' ? undefined : activeDest,
+        },
+        {
+          onStatus: (message) => updateAssistant({ thinkingStatus: message }),
+          onReasoning: (chunk) =>
+            updateAssistant((current) => ({
+              ...current,
+              reasoning: `${current.reasoning || ''}${chunk}`,
+            })),
+          onTool: (event) =>
+            updateAssistant((current) => {
+              const steps = [...(current.thinkingSteps || [])];
+              if (event.status === 'start') {
+                steps.push({
+                  id: nextMessageId(event.name),
+                  toolCallId: event.id,
+                  label: event.label,
+                  done: false,
+                });
+              } else {
+                const matchIndex = event.id
+                  ? steps.findIndex((step) => step.toolCallId === event.id)
+                  : [...steps].reverse().findIndex((step) => !step.done);
+                const index =
+                  event.id || matchIndex < 0
+                    ? matchIndex
+                    : steps.length - 1 - matchIndex;
+                if (index >= 0) {
+                  steps[index] = {
+                    ...steps[index],
+                    done: true,
+                    label: event.label,
+                  };
+                } else {
+                  steps.push({
+                    id: nextMessageId(`${event.name}-done`),
+                    toolCallId: event.id,
+                    label: event.label,
+                    done: true,
+                  });
+                }
+              }
+              return {
+                ...current,
+                thinkingSteps: steps,
+                thinkingStatus: event.label,
+              };
+            }),
+          onText: (chunk) =>
+            updateAssistant((current) => ({
+              ...current,
+              content: `${current.content}${chunk}`,
+            })),
+          onActivity: (activity) =>
+            updateAssistant((current) => {
+              const existing = current.activities || [];
+              if (existing.some((item) => item.id === activity.id)) return current;
+              return { ...current, activities: [...existing, activity] };
+            }),
+        },
+      );
+
+      updateAssistant({
         content: response.reply,
-        timestamp: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
         activities: response.activities,
         webSources: response.webSources,
         suggestedActions: response.suggestedActions,
-      };
-      setMessages((prev) => [...prev, assistantMsg]);
+        reasoning: response.reasoning,
+        streaming: false,
+        thinkingStatus: undefined,
+      });
     } catch (err: any) {
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `err-${Date.now()}`,
-          role: 'assistant',
-          content: `Could not reach the AI concierge right now (${err?.message || 'network error'}). Make sure your backend is running or check Connection & Setup.`,
-          timestamp: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
-          isError: true,
-        },
-      ]);
+      updateAssistant({
+        content: `Could not reach the AI concierge right now (${err?.message || 'network error'}). Make sure your backend is running or check Connection & Setup.`,
+        streaming: false,
+        isError: true,
+      });
     } finally {
       setSending(false);
       scrollToEnd();
@@ -329,13 +426,30 @@ export default function ConciergeScreen() {
                       </Text>
                     </View>
                   )}
-                  <Text
-                    style={[
-                      styles.bubbleText,
-                      { color: isUser ? colors.tintText : colors.text },
-                    ]}>
-                    {msg.content}
-                  </Text>
+                  {isUser || msg.isError ? (
+                    <Text
+                      style={[
+                        styles.bubbleText,
+                        { color: isUser ? colors.tintText : colors.text },
+                      ]}>
+                      {msg.content}
+                    </Text>
+                  ) : (
+                    <>
+                      <ConciergeThinking
+                        colors={colors}
+                        status={msg.thinkingStatus}
+                        steps={msg.thinkingSteps || []}
+                        reasoning={msg.reasoning}
+                        active={Boolean(msg.streaming)}
+                      />
+                      <ConciergeMarkdown
+                        content={msg.content}
+                        colors={colors}
+                        showCaret={Boolean(msg.streaming && msg.content)}
+                      />
+                    </>
+                  )}
                 </View>
 
                 {/* Clickable DB-Backed Event & Activity Cards */}
@@ -433,7 +547,7 @@ export default function ConciergeScreen() {
           })
         )}
 
-        {sending && (
+        {sending && !messages.some((msg) => msg.streaming) ? (
           <View
             style={[
               styles.typingCard,
@@ -441,10 +555,10 @@ export default function ConciergeScreen() {
             ]}>
             <ActivityIndicator size="small" color={colors.tint} />
             <Text style={[styles.typingText, { color: colors.textSecondary }]}>
-              Researching & saving picks for {destination}…
+              Concierge is researching {destination}…
             </Text>
           </View>
-        )}
+        ) : null}
       </ScrollView>
 
       {/* Sticky Composer */}
@@ -633,8 +747,8 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
   },
   bubbleText: {
-    fontSize: 14,
-    lineHeight: 21,
+    fontSize: 15,
+    lineHeight: 22,
   },
   activitiesBlock: {
     marginTop: 10,

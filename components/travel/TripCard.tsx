@@ -2,13 +2,15 @@ import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { SymbolView } from 'expo-symbols';
 import { useAppTheme } from '@/components/useAppTheme';
-import type { TravelActivity, Trip } from '@/lib/api';
+import type { TravelActivity, Trip, TripStop } from '@/lib/api';
+import { formatTripDates } from '@/lib/trip-dates';
 
 interface TripCardProps {
   trip: Trip;
   onCycleStatus?: (trip: Trip) => void;
   onDelete?: (trip: Trip) => void;
   onOpenActivity?: (activity: TravelActivity) => void;
+  onOpenTrip?: (trip: Trip) => void;
 }
 
 const NEXT_STATUS: Record<Trip['status'], Trip['status']> = {
@@ -23,6 +25,7 @@ export function TripCard({
   onCycleStatus,
   onDelete,
   onOpenActivity,
+  onOpenTrip,
 }: TripCardProps) {
   const { colors } = useAppTheme();
 
@@ -50,9 +53,14 @@ export function TripCard({
 
       <View style={styles.content}>
         <View style={styles.headerRow}>
-          <Text style={[styles.title, { color: colors.text }]} numberOfLines={1}>
-            {trip.title}
-          </Text>
+          <Pressable
+            onPress={() => onOpenTrip?.(trip)}
+            style={{ flex: 1 }}
+            disabled={!onOpenTrip}>
+            <Text style={[styles.title, { color: colors.text }]} numberOfLines={1}>
+              {trip.title}
+            </Text>
+          </Pressable>
           <Pressable
             onPress={() => onCycleStatus?.(trip)}
             hitSlop={6}
@@ -81,7 +89,7 @@ export function TripCard({
             </Text>
           </View>
 
-          {trip.startDate ? (
+          {formatTripDates(trip) ? (
             <View style={styles.metaItem}>
               <SymbolView
                 name={{ ios: 'calendar', android: 'calendar_today', web: 'calendar_today' }}
@@ -89,8 +97,7 @@ export function TripCard({
                 tintColor={colors.textMuted}
               />
               <Text style={[styles.metaText, { color: colors.textMuted }]}>
-                {trip.startDate}
-                {trip.endDate ? `  →  ${trip.endDate}` : ''}
+                {formatTripDates(trip)}
               </Text>
             </View>
           ) : null}
@@ -120,7 +127,8 @@ export function TripCard({
         {trip.activities && trip.activities.length > 0 ? (
           <View style={styles.savedActivitiesWrap}>
             <Text style={[styles.savedActivitiesLabel, { color: colors.textMuted }]}>
-              SAVED EVENTS & ACTIVITIES ({trip.activities.length})
+              {(trip.activities as TripStop[]).filter((act) => act.visited).length}/
+              {trip.activities.length} stops visited
             </Text>
             <View style={styles.savedActivitiesList}>
               {trip.activities.map((act) => (
@@ -146,13 +154,22 @@ export function TripCard({
         ) : null}
 
         <View style={[styles.footer, { borderTopColor: colors.border }]}>
-          <Pressable
-            onPress={() => onCycleStatus?.(trip)}
-            style={({ pressed }) => [styles.footerAction, pressed && { opacity: 0.65 }]}>
-            <Text style={[styles.footerActionText, { color: colors.tint }]}>
-              Mark as {NEXT_STATUS[trip.status]}
-            </Text>
-          </Pressable>
+          <View style={styles.footerActions}>
+            <Pressable
+              onPress={() => onOpenTrip?.(trip)}
+              style={({ pressed }) => [styles.footerAction, pressed && { opacity: 0.65 }]}>
+              <Text style={[styles.footerActionText, { color: colors.tint }]}>
+                {trip.trackingActive ? 'Journey live' : 'Track trip'}
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => onCycleStatus?.(trip)}
+              style={({ pressed }) => [styles.footerAction, pressed && { opacity: 0.65 }]}>
+              <Text style={[styles.footerActionText, { color: colors.textSecondary }]}>
+                Mark as {NEXT_STATUS[trip.status]}
+              </Text>
+            </Pressable>
+          </View>
 
           {onDelete && (
             <Pressable
@@ -247,6 +264,11 @@ const styles = StyleSheet.create({
     marginTop: 12,
     paddingTop: 10,
     borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  footerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
   },
   footerAction: {
     paddingVertical: 2,

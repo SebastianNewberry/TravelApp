@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Image,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -34,6 +35,15 @@ import {
   type TravelActivity,
 } from '@/lib/api';
 import { useSession } from '@/lib/auth-client';
+import {
+  addDaysIso,
+  flexibleWindow,
+  TRIP_LENGTHS,
+  upcomingMonths,
+  type DateMode,
+  type TripLength,
+  type TripType,
+} from '@/lib/trip-dates';
 
 function addDaysFormatted(days: number): string {
   const date = new Date();
@@ -64,9 +74,17 @@ export default function ExploreScreen() {
   const [origin, setOrigin] = useState('JFK');
   const [destination, setDestination] = useState('CDG');
   const [departureDate, setDepartureDate] = useState(() => addDaysFormatted(14));
+  const [returnDate, setReturnDate] = useState(() => addDaysFormatted(21));
+  const [tripType, setTripType] = useState<TripType>('roundtrip');
+  const [dateMode, setDateMode] = useState<DateMode>('exact');
+  const [flexibleMonth, setFlexibleMonth] = useState(() => upcomingMonths(1)[0].key);
+  const [tripLength, setTripLength] = useState<TripLength>('week');
+  const [flexDays, setFlexDays] = useState(true);
   const [passengers, setPassengers] = useState(1);
 
   const [flights, setFlights] = useState<FlightOption[]>([]);
+  const [returnFlights, setReturnFlights] = useState<FlightOption[]>([]);
+  const [resultsCaption, setResultsCaption] = useState('');
   const [sortBy, setSortBy] = useState<'price' | 'stops'>('price');
   const [loadingFlights, setLoadingFlights] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -144,12 +162,35 @@ export default function ExploreScreen() {
     setDestination(dest.code);
   };
 
+  const resolvedDates = useMemo(() => {
+    if (dateMode === 'flexible') {
+      const window = flexibleWindow(flexibleMonth, tripLength);
+      return {
+        departureDate: window.startDate,
+        returnDate: tripType === 'roundtrip' ? window.endDate : undefined,
+      };
+    }
+    return {
+      departureDate: departureDate.trim(),
+      returnDate: tripType === 'roundtrip' ? returnDate.trim() : undefined,
+    };
+  }, [dateMode, departureDate, flexibleMonth, returnDate, tripLength, tripType]);
+
   const handleFlightSearch = async () => {
     const cleanOrigin = origin.trim().toUpperCase();
     const cleanDest = destination.trim().toUpperCase();
-    const cleanDate = departureDate.trim();
+    const cleanDate = resolvedDates.departureDate;
+    const cleanReturn = resolvedDates.returnDate;
     if (!cleanOrigin || !cleanDest || !cleanDate) {
       setErrorMessage('Enter an origin, destination, and departure date.');
+      return;
+    }
+    if (tripType === 'roundtrip' && !cleanReturn) {
+      setErrorMessage('Add a return date, or switch to one way.');
+      return;
+    }
+    if (tripType === 'roundtrip' && cleanReturn && cleanReturn < cleanDate) {
+      setErrorMessage('Return date must be on or after the departure date.');
       return;
     }
 
@@ -160,9 +201,23 @@ export default function ExploreScreen() {
         origin: cleanOrigin,
         destination: cleanDest,
         departureDate: cleanDate,
+        returnDate: cleanReturn,
         passengers,
+        tripType,
+        dateMode,
+        flexibilityDays: dateMode === 'flexible' && flexDays ? 3 : undefined,
       });
       setFlights(data.flights);
+      setReturnFlights(data.returnFlights ?? []);
+      setResultsCaption(
+        dateMode === 'flexible'
+          ? `${data.flights.length} outbound flights · Flexible ${cleanDate}${
+              cleanReturn ? ` → ${cleanReturn}` : ''
+            }${flexDays ? ' · ±3 days' : ''}`
+          : `${data.flights.length} outbound flights · ${cleanDate}${
+              cleanReturn ? ` → ${cleanReturn}` : ' · One way'
+            }`,
+      );
       setApiOnline(true);
     } catch (err: any) {
       setApiOnline(false);
@@ -187,12 +242,24 @@ export default function ExploreScreen() {
 
     try {
       const city = AIRPORT_LABELS[flight.destination] || flight.destination;
+      const start = resolvedDates.departureDate;
+      const end = resolvedDates.returnDate;
+      const dateNote =
+        dateMode === 'flexible'
+          ? `Flexible dates${flexDays ? ' · ±3 days' : ''}`
+          : tripType === 'roundtrip'
+            ? `Round trip ${start} → ${end}`
+            : `One way ${start}`;
       await createTrip({
         title: `${flight.origin} → ${city} Trip`,
         destination: `${city} (${flight.destination})`,
-        startDate: departureDate,
+        startDate: start,
+        endDate: end,
+        tripType,
+        dateMode,
+        flexibilityDays: dateMode === 'flexible' && flexDays ? 3 : undefined,
         budget: flight.price * flight.passengers,
-        notes: `${flight.airline} ${flight.flightNumber} · ${flight.duration} (${flight.stops}) · $${flight.price}/traveler`,
+        notes: `${flight.airline} ${flight.flightNumber} · ${flight.duration} (${flight.stops}) · $${flight.price}/traveler · ${dateNote}`,
       });
       setSavedFlightIds((prev) => ({ ...prev, [flight.id]: true }));
     } catch (err: any) {
@@ -231,10 +298,9 @@ export default function ExploreScreen() {
 
           <View style={styles.heroTopBar}>
             <View style={styles.brandBadge}>
-              <SymbolView
-                name={{ ios: 'globe.americas.fill', android: 'public', web: 'public' }}
-                size={15}
-                tintColor="#FFFFFF"
+              <Image
+                source={require('../../assets/images/logo.png')}
+                style={styles.brandLogo}
               />
               <Text style={styles.brandText}>WANDER</Text>
             </View>
@@ -355,72 +421,284 @@ export default function ExploreScreen() {
               </View>
             </View>
 
-            {/* Date + Passengers Row */}
-            <View style={styles.secondaryRow}>
-              <View
-                style={[
-                  styles.dateBox,
-                  { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
-                ]}>
-                <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>DEPARTURE</Text>
-                <TextInput
-                  style={[styles.dateInput, { color: colors.text }]}
-                  value={departureDate}
-                  onChangeText={setDepartureDate}
-                  placeholder="YYYY-MM-DD"
-                  placeholderTextColor={colors.textMuted}
-                />
-              </View>
-
-              <View
-                style={[
-                  styles.stepperBox,
-                  { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
-                ]}>
-                <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>TRAVELERS</Text>
-                <View style={styles.stepperRow}>
-                  <Pressable
-                    onPress={() => setPassengers((p) => Math.max(1, p - 1))}
-                    style={[styles.stepBtn, { backgroundColor: colors.surface }]}>
-                    <Text style={[styles.stepBtnText, { color: colors.text }]}>−</Text>
-                  </Pressable>
-                  <Text style={[styles.stepValue, { color: colors.text }]}>{passengers}</Text>
-                  <Pressable
-                    onPress={() => setPassengers((p) => Math.min(9, p + 1))}
-                    style={[styles.stepBtn, { backgroundColor: colors.surface }]}>
-                    <Text style={[styles.stepBtnText, { color: colors.text }]}>+</Text>
-                  </Pressable>
-                </View>
-              </View>
-            </View>
-
-            {/* Quick Date Chips */}
-            <View style={styles.datePresetRow}>
-              {DATE_PRESETS.map((preset) => {
-                const value = addDaysFormatted(preset.days);
-                const active = departureDate === value;
+            <View style={styles.modeRow}>
+              {([
+                ['roundtrip', 'Round trip'],
+                ['oneway', 'One way'],
+              ] as const).map(([value, label]) => {
+                const active = tripType === value;
                 return (
                   <Pressable
-                    key={preset.label}
-                    onPress={() => setDepartureDate(value)}
+                    key={value}
+                    onPress={() => setTripType(value)}
                     style={[
-                      styles.presetChip,
+                      styles.modeChip,
                       {
-                        backgroundColor: active ? colors.tintSoft : colors.surfaceSubtle,
-                        borderColor: active ? colors.tint : 'transparent',
+                        backgroundColor: active ? colors.tint : colors.surfaceSubtle,
+                        borderColor: active ? colors.tint : colors.border,
                       },
                     ]}>
                     <Text
                       style={[
-                        styles.presetText,
-                        { color: active ? colors.tint : colors.textSecondary },
+                        styles.modeChipText,
+                        { color: active ? colors.tintText : colors.textSecondary },
                       ]}>
-                      {preset.label}
+                      {label}
                     </Text>
                   </Pressable>
                 );
               })}
             </View>
+
+            <View style={styles.modeRow}>
+              {([
+                ['exact', 'Exact dates'],
+                ['flexible', 'Flexible'],
+              ] as const).map(([value, label]) => {
+                const active = dateMode === value;
+                return (
+                  <Pressable
+                    key={value}
+                    onPress={() => setDateMode(value)}
+                    style={[
+                      styles.modeChip,
+                      {
+                        backgroundColor: active ? colors.tintSoft : colors.surfaceSubtle,
+                        borderColor: active ? colors.tint : colors.border,
+                      },
+                    ]}>
+                    <Text
+                      style={[
+                        styles.modeChipText,
+                        { color: active ? colors.tint : colors.textSecondary },
+                      ]}>
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {dateMode === 'exact' ? (
+              <>
+                <View style={styles.secondaryRow}>
+                  <View
+                    style={[
+                      styles.dateBox,
+                      { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
+                    ]}>
+                    <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>DEPARTURE</Text>
+                    <TextInput
+                      style={[styles.dateInput, { color: colors.text }]}
+                      value={departureDate}
+                      onChangeText={(value) => {
+                        setDepartureDate(value);
+                        if (tripType === 'roundtrip' && returnDate < value) {
+                          setReturnDate(addDaysIso(value, 7));
+                        }
+                      }}
+                      placeholder="YYYY-MM-DD"
+                      placeholderTextColor={colors.textMuted}
+                    />
+                  </View>
+
+                  {tripType === 'roundtrip' ? (
+                    <View
+                      style={[
+                        styles.dateBox,
+                        { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
+                      ]}>
+                      <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>RETURN</Text>
+                      <TextInput
+                        style={[styles.dateInput, { color: colors.text }]}
+                        value={returnDate}
+                        onChangeText={setReturnDate}
+                        placeholder="YYYY-MM-DD"
+                        placeholderTextColor={colors.textMuted}
+                      />
+                    </View>
+                  ) : (
+                    <View
+                      style={[
+                        styles.stepperBox,
+                        { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
+                      ]}>
+                      <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>TRAVELERS</Text>
+                      <View style={styles.stepperRow}>
+                        <Pressable
+                          onPress={() => setPassengers((p) => Math.max(1, p - 1))}
+                          style={[styles.stepBtn, { backgroundColor: colors.surface }]}>
+                          <Text style={[styles.stepBtnText, { color: colors.text }]}>−</Text>
+                        </Pressable>
+                        <Text style={[styles.stepValue, { color: colors.text }]}>{passengers}</Text>
+                        <Pressable
+                          onPress={() => setPassengers((p) => Math.min(9, p + 1))}
+                          style={[styles.stepBtn, { backgroundColor: colors.surface }]}>
+                          <Text style={[styles.stepBtnText, { color: colors.text }]}>+</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  )}
+                </View>
+
+                {tripType === 'roundtrip' ? (
+                  <View style={styles.secondaryRow}>
+                    <View
+                      style={[
+                        styles.stepperBox,
+                        { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
+                      ]}>
+                      <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>TRAVELERS</Text>
+                      <View style={styles.stepperRow}>
+                        <Pressable
+                          onPress={() => setPassengers((p) => Math.max(1, p - 1))}
+                          style={[styles.stepBtn, { backgroundColor: colors.surface }]}>
+                          <Text style={[styles.stepBtnText, { color: colors.text }]}>−</Text>
+                        </Pressable>
+                        <Text style={[styles.stepValue, { color: colors.text }]}>{passengers}</Text>
+                        <Pressable
+                          onPress={() => setPassengers((p) => Math.min(9, p + 1))}
+                          style={[styles.stepBtn, { backgroundColor: colors.surface }]}>
+                          <Text style={[styles.stepBtnText, { color: colors.text }]}>+</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  </View>
+                ) : null}
+
+                <View style={styles.datePresetRow}>
+                  {DATE_PRESETS.map((preset) => {
+                    const value = addDaysFormatted(preset.days);
+                    const active = departureDate === value;
+                    return (
+                      <Pressable
+                        key={preset.label}
+                        onPress={() => {
+                          setDepartureDate(value);
+                          if (tripType === 'roundtrip') {
+                            setReturnDate(addDaysIso(value, 7));
+                          }
+                        }}
+                        style={[
+                          styles.presetChip,
+                          {
+                            backgroundColor: active ? colors.tintSoft : colors.surfaceSubtle,
+                            borderColor: active ? colors.tint : 'transparent',
+                          },
+                        ]}>
+                        <Text
+                          style={[
+                            styles.presetText,
+                            { color: active ? colors.tint : colors.textSecondary },
+                          ]}>
+                          {preset.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </>
+            ) : (
+              <>
+                <Text style={[styles.fieldLabel, { color: colors.textMuted, marginBottom: 8 }]}>
+                  TRAVEL MONTH
+                </Text>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.datePresetRow}>
+                  {upcomingMonths().map((month) => {
+                    const active = flexibleMonth === month.key;
+                    return (
+                      <Pressable
+                        key={month.key}
+                        onPress={() => setFlexibleMonth(month.key)}
+                        style={[
+                          styles.presetChip,
+                          {
+                            backgroundColor: active ? colors.tintSoft : colors.surfaceSubtle,
+                            borderColor: active ? colors.tint : 'transparent',
+                          },
+                        ]}>
+                        <Text
+                          style={[
+                            styles.presetText,
+                            { color: active ? colors.tint : colors.textSecondary },
+                          ]}>
+                          {month.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+
+                <Text style={[styles.fieldLabel, { color: colors.textMuted, marginBottom: 8 }]}>
+                  TRIP LENGTH
+                </Text>
+                <View style={styles.datePresetRow}>
+                  {TRIP_LENGTHS.map((length) => {
+                    const active = tripLength === length.key;
+                    return (
+                      <Pressable
+                        key={length.key}
+                        onPress={() => setTripLength(length.key)}
+                        style={[
+                          styles.presetChip,
+                          {
+                            backgroundColor: active ? colors.tintSoft : colors.surfaceSubtle,
+                            borderColor: active ? colors.tint : 'transparent',
+                          },
+                        ]}>
+                        <Text
+                          style={[
+                            styles.presetText,
+                            { color: active ? colors.tint : colors.textSecondary },
+                          ]}>
+                          {length.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+
+                <Pressable
+                  onPress={() => setFlexDays((value) => !value)}
+                  style={[
+                    styles.flexToggle,
+                    {
+                      backgroundColor: flexDays ? colors.tintSoft : colors.surfaceSubtle,
+                      borderColor: flexDays ? colors.tint : colors.border,
+                    },
+                  ]}>
+                  <Text style={[styles.flexToggleText, { color: flexDays ? colors.tint : colors.textSecondary }]}>
+                    {flexDays ? 'Dates can move ± 3 days' : 'Use these dates as shown'}
+                  </Text>
+                </Pressable>
+
+                <View style={styles.secondaryRow}>
+                  <View
+                    style={[
+                      styles.stepperBox,
+                      { backgroundColor: colors.surfaceSubtle, borderColor: colors.border },
+                    ]}>
+                    <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>TRAVELERS</Text>
+                    <View style={styles.stepperRow}>
+                      <Pressable
+                        onPress={() => setPassengers((p) => Math.max(1, p - 1))}
+                        style={[styles.stepBtn, { backgroundColor: colors.surface }]}>
+                        <Text style={[styles.stepBtnText, { color: colors.text }]}>−</Text>
+                      </Pressable>
+                      <Text style={[styles.stepValue, { color: colors.text }]}>{passengers}</Text>
+                      <Pressable
+                        onPress={() => setPassengers((p) => Math.min(9, p + 1))}
+                        style={[styles.stepBtn, { backgroundColor: colors.surface }]}>
+                        <Text style={[styles.stepBtnText, { color: colors.text }]}>+</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                </View>
+              </>
+            )}
 
             {/* Primary Search CTA */}
             <Pressable
@@ -485,7 +763,7 @@ export default function ExploreScreen() {
                     {origin.toUpperCase()} → {destination.toUpperCase()}
                   </Text>
                   <Text style={[styles.sectionCaption, { color: colors.textMuted }]}>
-                    {sortedFlights.length} flights found for {departureDate}
+                    {resultsCaption}
                   </Text>
                 </View>
 
@@ -526,6 +804,22 @@ export default function ExploreScreen() {
                   onSaveTrip={handleSaveFlightAsTrip}
                 />
               ))}
+
+              {tripType === 'roundtrip' && returnFlights.length > 0 ? (
+                <View style={{ marginTop: 8 }}>
+                  <Text style={[styles.sectionTitle, { color: colors.text, marginBottom: 10 }]}>
+                    Return flights
+                  </Text>
+                  {returnFlights.map((flight) => (
+                    <FlightTicketCard
+                      key={flight.id}
+                      flight={flight}
+                      saved={Boolean(savedFlightIds[flight.id])}
+                      onSaveTrip={handleSaveFlightAsTrip}
+                    />
+                  ))}
+                </View>
+              ) : null}
             </View>
           )}
         </View>
@@ -724,7 +1018,11 @@ const styles = StyleSheet.create({
   brandBadge: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
+    gap: 8,
+  },
+  brandLogo: {
+    width: 34,
+    height: 34,
   },
   brandText: {
     color: '#FFFFFF',
@@ -864,10 +1162,37 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '800',
   },
+  modeRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 10,
+  },
+  modeChip: {
+    flex: 1,
+    alignItems: 'center',
+    paddingVertical: 9,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  modeChipText: {
+    fontSize: 12,
+    fontWeight: '800',
+  },
   datePresetRow: {
     flexDirection: 'row',
     gap: 8,
     marginBottom: 14,
+  },
+  flexToggle: {
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginBottom: 12,
+  },
+  flexToggleText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
   presetChip: {
     paddingHorizontal: 11,

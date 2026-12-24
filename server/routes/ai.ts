@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { streamSSE } from "hono/streaming";
 import {
   enrichActivityWithLiveSearch,
   findActivitiesForDestination,
@@ -13,6 +14,46 @@ import {
   getOpenRouterModelId,
   getParallelApiKey,
 } from "../services/secrets";
+
+export type ChatStreamEvent =
+  | { type: "status"; message: string }
+  | { type: "reasoning"; text: string }
+  | {
+      type: "tool";
+      id?: string;
+      name: string;
+      status: "start" | "end";
+      label: string;
+    }
+  | { type: "text"; text: string }
+  | { type: "activity"; activity: ActivityRecord }
+  | { type: "done"; payload: ChatSuccessPayload }
+  | { type: "error"; error: string };
+
+export interface ChatSuccessPayload {
+  reply: string;
+  agent: string;
+  provider: string;
+  model: string | null;
+  webSearchProvider: "parallel" | "brave" | null;
+  googlePlacesEnabled: boolean;
+  activities: ActivityRecord[];
+  webSources: WebSearchResult[];
+  reasoning?: string;
+  suggestedActions: { label: string; action: string }[];
+  timestamp: string;
+}
+
+function unwrapToolOutput(item: any): any {
+  const payload = item?.payload ?? item;
+  return (
+    payload?.result ??
+    item?.result ??
+    payload?.output ??
+    item?.output ??
+    payload
+  );
+}
 
 function extractToolArtifacts(response: any): {
   activities: ActivityRecord[];
@@ -35,8 +76,7 @@ function extractToolArtifacts(response: any): {
   const sourceMap = new Map<string, WebSearchResult>();
 
   for (const item of collectedToolResults) {
-    const payload = item?.payload ?? item;
-    const output = payload?.result ?? item?.result ?? payload?.output ?? item?.output;
+    const output = unwrapToolOutput(item);
     if (!output || typeof output !== "object") continue;
 
     if (output.saved && output.activity?.id) {
@@ -65,6 +105,20 @@ function extractToolArtifacts(response: any): {
   };
 }
 
+function collectActivityFromToolResult(result: any): ActivityRecord | null {
+  const output = unwrapToolOutput(result);
+  if (output?.saved && output.activity?.id) {
+    return output.activity as ActivityRecord;
+  }
+  return null;
+}
+
+function collectSourcesFromToolResult(result: any): WebSearchResult[] {
+  const output = unwrapToolOutput(result);
+  if (!Array.isArray(output?.results)) return [];
+  return output.results.filter((r: any) => r?.url && r?.title);
+}
+
 export function getIntegrationsStatus() {
   const hasOpenRouter = Boolean(getOpenRouterApiKey());
   const hasOpenAi = Boolean(getOpenAiApiKey());
@@ -77,7 +131,10 @@ export function getIntegrationsStatus() {
     openai: hasOpenAi,
     parallelSearch: hasParallel,
     braveSearch: hasBrave,
-    webSearchProvider: hasParallel ? "parallel" : hasBrave ? "brave" : null,
+    webSearchProvider: (hasParallel ? "parallel" : hasBrave ? "brave" : null) as
+      | "parallel"
+      | "brave"
+      | null,
     googlePlaces: hasGooglePlaces,
     activeModel: hasOpenRouter
       ? getOpenRouterModelId()
@@ -85,6 +142,251 @@ export function getIntegrationsStatus() {
         ? "openai/gpt-4o-mini"
         : null,
   };
+}
+
+function buildPrompt(message: string, destination?: string) {
+  return destination
+    ? `User is planning a trip to ${destination}. Request: ${message}\nRemember to call webSearch for live events/venues when helpful, and call saveRecommendedActivity using exact real place/event names for each recommendation.`
+    : `${message}\nRemember to call webSearch for live events/venues when helpful, and call saveRecommendedActivity using exact real place/event names for each recommendation.`;
+}
+
+function describeToolCall(toolName: string, args: any): string {
+  if (toolName === "webSearch") {
+    return args?.query
+      ? `Searching the live web for “${args.query}”`
+      : "Searching the live web";
+  }
+  if (toolName === "saveRecommendedActivity") {
+    return args?.title ? `Saving ${args.title} as a pick` : "Saving a recommendation";
+  }
+  if (toolName === "searchFlights") {
+    const origin = args?.origin ? String(args.origin).toUpperCase() : "";
+    const destination = args?.destination ? String(args.destination).toUpperCase() : "";
+    return origin && destination
+      ? `Checking sample flights from ${origin} to ${destination}`
+      : "Checking sample flight options";
+  }
+  if (toolName === "createItinerary") {
+    return args?.destination
+      ? `Drafting a ${args.days || ""}-day outline for ${args.destination}`.replace("  ", " ")
+      : "Drafting a day-by-day outline";
+  }
+  return `Using ${toolName}`;
+}
+
+function modelSupportsReasoning(modelId: string | null): boolean {
+  if (!modelId) return false;
+  const id = modelId.toLowerCase();
+  return (
+    /\b(o1|o3|o4|gpt-5|r1|qwq)\b/.test(id) ||
+    id.includes("reason") ||
+    id.includes("thinking") ||
+    id.includes("deepseek-r1")
+  );
+}
+
+function getReasoningProviderOptions(modelId: string | null) {
+  if (!modelSupportsReasoning(modelId)) return undefined;
+  return {
+    openai: { reasoningEffort: "medium" },
+    openrouter: { reasoning: { effort: "medium" } },
+  };
+}
+
+async function* iterateReadableStream(stream: ReadableStream<any>): AsyncGenerator<any> {
+  if (typeof (stream as any)[Symbol.asyncIterator] === "function") {
+    yield* stream as any;
+    return;
+  }
+
+  const reader = stream.getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value !== undefined) yield value;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function suggestedActions() {
+  return [
+    { label: "Find Live Events", action: "find_events" },
+    { label: "Top Local Food", action: "explore_food" },
+    { label: "Search Flights", action: "search_flights" },
+  ];
+}
+
+async function runTravelChat(options: {
+  message: string;
+  destination?: string;
+  emit?: (event: ChatStreamEvent) => Promise<void> | void;
+}): Promise<ChatSuccessPayload> {
+  const { message, destination, emit } = options;
+  const send = async (event: ChatStreamEvent) => {
+    if (emit) await emit(event);
+  };
+
+  const status = getIntegrationsStatus();
+  const openRouterKey = getOpenRouterApiKey();
+  const openAiKey = getOpenAiApiKey();
+  const hasLlmKey = Boolean(openRouterKey || openAiKey);
+  const provider = openRouterKey ? "openrouter" : openAiKey ? "openai" : "none";
+
+  let agentReply = "";
+  let reasoningText = "";
+  const recommendedActivities: ActivityRecord[] = [];
+  const webSources: WebSearchResult[] = [];
+  const seenActivityIds = new Set<string>();
+  const seenSourceUrls = new Set<string>();
+
+  const rememberActivity = async (activity: ActivityRecord) => {
+    if (seenActivityIds.has(activity.id)) return;
+    seenActivityIds.add(activity.id);
+    recommendedActivities.push(activity);
+    await send({ type: "activity", activity });
+  };
+
+  const rememberSources = (results: WebSearchResult[]) => {
+    for (const result of results) {
+      if (!result?.url || seenSourceUrls.has(result.url)) continue;
+      seenSourceUrls.add(result.url);
+      webSources.push({
+        title: result.title,
+        url: result.url,
+        description: result.description || "",
+        hostname: result.hostname || result.url,
+        age: result.age,
+      });
+    }
+  };
+
+  await send({
+    type: "status",
+    message: destination
+      ? `Planning ${destination} and checking live sources…`
+      : "Planning your trip and checking live sources…",
+  });
+
+  if (hasLlmKey) {
+    if (openRouterKey) process.env.OPENROUTER_API_KEY = openRouterKey;
+    if (openAiKey) process.env.OPENAI_API_KEY = openAiKey;
+
+    try {
+      const { travelAgent } = await import("../mastra");
+      const prompt = buildPrompt(message, destination);
+      const reasoningOptions = getReasoningProviderOptions(status.activeModel);
+
+      const stream = await travelAgent.stream([{ role: "user", content: prompt }], {
+        maxSteps: 10,
+        ...(reasoningOptions ? { providerOptions: reasoningOptions } : {}),
+      });
+
+      let writingStarted = false;
+
+      for await (const chunk of iterateReadableStream(stream.fullStream as any)) {
+        const type = (chunk as any)?.type;
+        const payload = (chunk as any)?.payload ?? {};
+
+        if (type === "reasoning-delta" && payload.text) {
+          reasoningText += payload.text;
+          await send({ type: "reasoning", text: payload.text });
+          continue;
+        }
+
+        if (type === "tool-call") {
+          await send({
+            type: "tool",
+            id: payload.toolCallId,
+            name: payload.toolName || "tool",
+            status: "start",
+            label: describeToolCall(payload.toolName || "tool", payload.args),
+          });
+          continue;
+        }
+
+        if (type === "tool-result") {
+          const activity = collectActivityFromToolResult(chunk);
+          if (activity) await rememberActivity(activity);
+          rememberSources(collectSourcesFromToolResult(chunk));
+          await send({
+            type: "tool",
+            id: payload.toolCallId,
+            name: payload.toolName || "tool",
+            status: "end",
+            label:
+              payload.toolName === "saveRecommendedActivity" && activity?.title
+                ? `Saved ${activity.title}`
+                : payload.toolName === "webSearch"
+                  ? "Live web results ready"
+                  : payload.toolName === "createItinerary"
+                    ? "Day-by-day outline ready"
+                    : payload.toolName === "searchFlights"
+                      ? "Sample flight options ready"
+                      : "Research step complete",
+          });
+          continue;
+        }
+
+        if (type === "text-delta" && payload.text) {
+          if (!writingStarted) {
+            writingStarted = true;
+            await send({ type: "status", message: "Writing recommendations…" });
+          }
+          agentReply += payload.text;
+          await send({ type: "text", text: payload.text });
+        }
+      }
+
+      const fullOutput = await stream.getFullOutput();
+      if (!agentReply) {
+        agentReply = fullOutput.text || "Here are curated recommendations for your trip.";
+      }
+      if (!reasoningText && fullOutput.reasoningText) {
+        reasoningText = fullOutput.reasoningText;
+      }
+
+      const extracted = extractToolArtifacts(fullOutput);
+      for (const activity of extracted.activities) {
+        await rememberActivity(activity);
+      }
+      rememberSources(extracted.webSources);
+    } catch (agentError: any) {
+      console.warn("Mastra agent execution warning:", agentError.message);
+      agentReply = `I ran into a hiccup reaching the AI model (${agentError.message}), so here are top stored recommendations for ${destination || "your trip"} that you can tap to explore.`;
+      await send({ type: "text", text: agentReply });
+    }
+  } else {
+    agentReply =
+      "[TravelConcierge] Set OPENROUTER_API_KEY in .env or SST secrets to activate live AI planning. Meanwhile, explore these stored experiences below!";
+    await send({ type: "text", text: agentReply });
+  }
+
+  if (recommendedActivities.length === 0 && destination) {
+    const fallback = await findActivitiesForDestination(destination, 4);
+    for (const activity of fallback) {
+      await rememberActivity(activity);
+    }
+  }
+
+  const payload: ChatSuccessPayload = {
+    reply: agentReply,
+    agent: "TravelConcierge",
+    provider,
+    model: status.activeModel,
+    webSearchProvider: status.webSearchProvider,
+    googlePlacesEnabled: status.googlePlaces,
+    activities: recommendedActivities,
+    webSources: webSources.slice(0, 6),
+    reasoning: reasoningText || undefined,
+    suggestedActions: suggestedActions(),
+    timestamp: new Date().toISOString(),
+  };
+
+  await send({ type: "done", payload });
+  return payload;
 }
 
 export function registerAiRoutes(app: Hono) {
@@ -134,68 +436,46 @@ export function registerAiRoutes(app: Hono) {
         return c.json({ error: "Message is required" }, 400);
       }
 
-      let agentReply: string;
-      let recommendedActivities: ActivityRecord[] = [];
-      let webSources: WebSearchResult[] = [];
-      let toolResults: any[] = [];
-
-      const openRouterKey = getOpenRouterApiKey();
-      const openAiKey = getOpenAiApiKey();
-      const hasLlmKey = Boolean(openRouterKey || openAiKey);
-      const provider = openRouterKey ? "openrouter" : openAiKey ? "openai" : "none";
-
-      if (hasLlmKey) {
-        if (openRouterKey) process.env.OPENROUTER_API_KEY = openRouterKey;
-        if (openAiKey) process.env.OPENAI_API_KEY = openAiKey;
-
-        try {
-          const { travelAgent } = await import("../mastra");
-          const prompt = destination
-            ? `User is planning a trip to ${destination}. Request: ${message}\nRemember to call webSearch for live events/venues when helpful, and call saveRecommendedActivity using exact real place/event names for each recommendation.`
-            : `${message}\nRemember to call webSearch for live events/venues when helpful, and call saveRecommendedActivity using exact real place/event names for each recommendation.`;
-
-          const response = await travelAgent.generate(
-            [{ role: "user", content: prompt }],
-            { maxSteps: 8 },
-          );
-
-          agentReply = response.text || "Here are curated recommendations for your trip.";
-          const extracted = extractToolArtifacts(response);
-          recommendedActivities = extracted.activities;
-          webSources = extracted.webSources;
-          toolResults = extracted.rawToolResults;
-        } catch (agentError: any) {
-          console.warn("Mastra agent execution warning:", agentError.message);
-          agentReply = `I ran into a hiccup reaching the AI model (${agentError.message}), so here are top stored recommendations for ${destination || "your trip"} that you can tap to explore.`;
-        }
-      } else {
-        agentReply = `[TravelConcierge] Set OPENROUTER_API_KEY in .env or SST secrets to activate live AI planning. Meanwhile, explore these stored experiences below!`;
-      }
-
-      if (recommendedActivities.length === 0 && destination) {
-        recommendedActivities = await findActivitiesForDestination(destination, 4);
-      }
-
-      const status = getIntegrationsStatus();
-      return c.json({
-        reply: agentReply,
-        agent: "TravelConcierge",
-        provider,
-        model: status.activeModel,
-        webSearchProvider: status.webSearchProvider,
-        googlePlacesEnabled: status.googlePlaces,
-        activities: recommendedActivities,
-        webSources,
-        toolResults,
-        suggestedActions: [
-          { label: "Find Live Events", action: "find_events" },
-          { label: "Top Local Food", action: "explore_food" },
-          { label: "Search Flights", action: "search_flights" },
-        ],
-        timestamp: new Date().toISOString(),
-      });
+      const payload = await runTravelChat({ message, destination });
+      return c.json(payload);
     } catch (error: any) {
       return c.json({ error: error.message || "Failed to process chat message" }, 500);
     }
+  });
+
+  // Streaming concierge: research/thinking events, then tokens, then saved picks
+  app.post("/api/chat/stream", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const { message, destination } = body ?? {};
+
+    if (!message) {
+      return c.json({ error: "Message is required" }, 400);
+    }
+
+    c.header("Cache-Control", "no-cache, no-transform");
+    c.header("X-Accel-Buffering", "no");
+
+    return streamSSE(c, async (stream) => {
+      try {
+        await runTravelChat({
+          message,
+          destination,
+          emit: async (event) => {
+            await stream.writeSSE({
+              event: event.type,
+              data: JSON.stringify(event),
+            });
+          },
+        });
+      } catch (error: any) {
+        await stream.writeSSE({
+          event: "error",
+          data: JSON.stringify({
+            type: "error",
+            error: error?.message || "Failed to process chat message",
+          }),
+        });
+      }
+    });
   });
 }

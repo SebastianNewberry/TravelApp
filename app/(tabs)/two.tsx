@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -10,21 +10,33 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { router, type Href } from 'expo-router';
+import { router, useFocusEffect, type Href } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { SymbolView } from 'expo-symbols';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useAppTheme } from '@/components/useAppTheme';
+import { TravelMap } from '@/components/travel/TravelMap';
 import { TripCard } from '@/components/travel/TripCard';
 import {
   createTrip,
   deleteTrip,
+  getTravelMap,
   getTrips,
   updateTripStatus,
+  type TravelMapPlace,
   type Trip,
+  type TripJourney,
 } from '@/lib/api';
 import { signIn, signOut, signUp, useSession } from '@/lib/auth-client';
+import {
+  flexibleWindow,
+  TRIP_LENGTHS,
+  upcomingMonths,
+  type DateMode,
+  type TripLength,
+  type TripType,
+} from '@/lib/trip-dates';
 
 type FilterTab = 'all' | 'planning' | 'booked' | 'completed';
 
@@ -41,6 +53,14 @@ export default function TripsScreen() {
   const { data: session, isPending: sessionLoading } = useSession();
 
   const [trips, setTrips] = useState<Trip[]>([]);
+  const [mapPlaces, setMapPlaces] = useState<TravelMapPlace[]>([]);
+  const [mapJourneys, setMapJourneys] = useState<TripJourney[]>([]);
+  const [mapStats, setMapStats] = useState({
+    trips: 0,
+    mappedPlaces: 0,
+    visitedPlaces: 0,
+    citiesVisited: 0,
+  });
   const [loadingTrips, setLoadingTrips] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [filter, setFilter] = useState<FilterTab>('all');
@@ -59,6 +79,11 @@ export default function TripsScreen() {
   const [destination, setDestination] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
+  const [tripType, setTripType] = useState<TripType>('roundtrip');
+  const [dateMode, setDateMode] = useState<DateMode>('exact');
+  const [flexibleMonth, setFlexibleMonth] = useState(() => upcomingMonths(1)[0].key);
+  const [tripLength, setTripLength] = useState<TripLength>('week');
+  const [flexDays, setFlexDays] = useState(true);
   const [budget, setBudget] = useState('');
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -70,29 +95,47 @@ export default function TripsScreen() {
       return;
     }
     try {
-      const data = await getTrips();
-      setTrips(data.trips);
+      const [tripData, mapData] = await Promise.all([getTrips(), getTravelMap()]);
+      setTrips(tripData.trips);
+      setMapPlaces(mapData.places);
+      setMapJourneys(mapData.journeys ?? []);
+      setMapStats(mapData.stats);
     } catch (err: any) {
       console.warn('Error fetching trips:', err?.message);
     }
   }, [session?.user]);
 
-  useEffect(() => {
-    let active = true;
-    if (!session?.user) {
-      return;
-    }
-    getTrips()
-      .then((data) => {
-        if (active) setTrips(data.trips);
-      })
-      .catch((err: any) => {
-        console.warn('Error fetching trips:', err?.message);
-      });
-    return () => {
-      active = false;
-    };
-  }, [session?.user]);
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      if (!session?.user) {
+        setTrips([]);
+        setMapPlaces([]);
+        setMapJourneys([]);
+        setMapStats({
+          trips: 0,
+          mappedPlaces: 0,
+          visitedPlaces: 0,
+          citiesVisited: 0,
+        });
+        return;
+      }
+      Promise.all([getTrips(), getTravelMap()])
+        .then(([tripData, mapData]) => {
+          if (!active) return;
+          setTrips(tripData.trips);
+          setMapPlaces(mapData.places);
+          setMapJourneys(mapData.journeys ?? []);
+          setMapStats(mapData.stats);
+        })
+        .catch((err: any) => {
+          console.warn('Error fetching trips:', err?.message);
+        });
+      return () => {
+        active = false;
+      };
+    }, [session?.user]),
+  );
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -160,13 +203,27 @@ export default function TripsScreen() {
     }
 
     const parsedBudget = budget.trim() ? Number(budget.replace(/[^0-9]/g, '')) : undefined;
+    const flexibleDates =
+      dateMode === 'flexible' ? flexibleWindow(flexibleMonth, tripLength) : null;
+    const nextStart = flexibleDates?.startDate || startDate.trim() || undefined;
+    const nextEnd =
+      tripType === 'oneway'
+        ? undefined
+        : flexibleDates?.endDate || endDate.trim() || undefined;
+    if (dateMode === 'exact' && tripType === 'roundtrip' && nextStart && nextEnd && nextEnd < nextStart) {
+      setFormError('Return date must be on or after the start date.');
+      return;
+    }
     setSubmitting(true);
     try {
       const { trip: newTrip } = await createTrip({
         title: title.trim(),
         destination: destination.trim(),
-        startDate: startDate.trim() || undefined,
-        endDate: endDate.trim() || undefined,
+        startDate: nextStart,
+        endDate: nextEnd,
+        tripType,
+        dateMode,
+        flexibilityDays: dateMode === 'flexible' && flexDays ? 3 : undefined,
         budget: parsedBudget && !Number.isNaN(parsedBudget) ? parsedBudget : undefined,
         notes: notes.trim() || undefined,
       });
@@ -175,9 +232,13 @@ export default function TripsScreen() {
       setDestination('');
       setStartDate('');
       setEndDate('');
+      setTripType('roundtrip');
+      setDateMode('exact');
+      setFlexDays(true);
       setBudget('');
       setNotes('');
       setShowAddForm(false);
+      await fetchUserTrips();
     } catch (err: any) {
       setFormError(err?.message || 'Could not save trip.');
     } finally {
@@ -192,6 +253,7 @@ export default function TripsScreen() {
     );
     try {
       await updateTripStatus(item.id, next);
+      await fetchUserTrips();
     } catch (err: any) {
       setTrips((prev) =>
         prev.map((t) => (t.id === item.id ? { ...t, status: item.status } : t)),
@@ -210,6 +272,7 @@ export default function TripsScreen() {
           setTrips((prev) => prev.filter((t) => t.id !== item.id));
           try {
             await deleteTrip(item.id);
+            await fetchUserTrips();
           } catch (err: any) {
             await fetchUserTrips();
             Alert.alert('Delete failed', err?.message || 'Could not delete trip.');
@@ -524,42 +587,180 @@ export default function TripsScreen() {
               placeholderTextColor={colors.textMuted}
             />
 
-            <View style={styles.rowInputs}>
-              <View style={styles.flexOne}>
-                <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>START DATE</Text>
-                <TextInput
-                  style={[
-                    styles.input,
-                    {
-                      backgroundColor: colors.surfaceSubtle,
-                      borderColor: colors.border,
-                      color: colors.text,
-                    },
-                  ]}
-                  value={startDate}
-                  onChangeText={setStartDate}
-                  placeholder="2026-10-15"
-                  placeholderTextColor={colors.textMuted}
-                />
-              </View>
-              <View style={styles.flexOne}>
-                <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>END DATE</Text>
-                <TextInput
-                  style={[
-                    styles.input,
-                    {
-                      backgroundColor: colors.surfaceSubtle,
-                      borderColor: colors.border,
-                      color: colors.text,
-                    },
-                  ]}
-                  value={endDate}
-                  onChangeText={setEndDate}
-                  placeholder="2026-10-22"
-                  placeholderTextColor={colors.textMuted}
-                />
-              </View>
+            <View style={styles.modeRow}>
+              {([
+                ['roundtrip', 'Round trip'],
+                ['oneway', 'One way'],
+              ] as const).map(([value, label]) => {
+                const active = tripType === value;
+                return (
+                  <Pressable
+                    key={value}
+                    onPress={() => setTripType(value)}
+                    style={[
+                      styles.modeChip,
+                      {
+                        backgroundColor: active ? colors.tint : colors.surfaceSubtle,
+                        borderColor: active ? colors.tint : colors.border,
+                      },
+                    ]}>
+                    <Text
+                      style={[
+                        styles.modeChipText,
+                        { color: active ? colors.tintText : colors.textSecondary },
+                      ]}>
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
             </View>
+
+            <View style={styles.modeRow}>
+              {([
+                ['exact', 'Exact dates'],
+                ['flexible', 'Flexible'],
+              ] as const).map(([value, label]) => {
+                const active = dateMode === value;
+                return (
+                  <Pressable
+                    key={value}
+                    onPress={() => setDateMode(value)}
+                    style={[
+                      styles.modeChip,
+                      {
+                        backgroundColor: active ? colors.tintSoft : colors.surfaceSubtle,
+                        borderColor: active ? colors.tint : colors.border,
+                      },
+                    ]}>
+                    <Text
+                      style={[
+                        styles.modeChipText,
+                        { color: active ? colors.tint : colors.textSecondary },
+                      ]}>
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {dateMode === 'exact' ? (
+              <View style={styles.rowInputs}>
+                <View style={styles.flexOne}>
+                  <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>START DATE</Text>
+                  <TextInput
+                    style={[
+                      styles.input,
+                      {
+                        backgroundColor: colors.surfaceSubtle,
+                        borderColor: colors.border,
+                        color: colors.text,
+                      },
+                    ]}
+                    value={startDate}
+                    onChangeText={setStartDate}
+                    placeholder="2026-10-15"
+                    placeholderTextColor={colors.textMuted}
+                  />
+                </View>
+                {tripType === 'roundtrip' ? (
+                  <View style={styles.flexOne}>
+                    <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>RETURN DATE</Text>
+                    <TextInput
+                      style={[
+                        styles.input,
+                        {
+                          backgroundColor: colors.surfaceSubtle,
+                          borderColor: colors.border,
+                          color: colors.text,
+                        },
+                      ]}
+                      value={endDate}
+                      onChangeText={setEndDate}
+                      placeholder="2026-10-22"
+                      placeholderTextColor={colors.textMuted}
+                    />
+                  </View>
+                ) : null}
+              </View>
+            ) : (
+              <>
+                <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>TRAVEL MONTH</Text>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.filterRow}>
+                  {upcomingMonths().map((month) => {
+                    const active = flexibleMonth === month.key;
+                    return (
+                      <Pressable
+                        key={month.key}
+                        onPress={() => setFlexibleMonth(month.key)}
+                        style={[
+                          styles.filterChip,
+                          {
+                            backgroundColor: active ? colors.tint : colors.surfaceSubtle,
+                            borderColor: active ? colors.tint : colors.border,
+                          },
+                        ]}>
+                        <Text
+                          style={[
+                            styles.filterChipText,
+                            { color: active ? colors.tintText : colors.textSecondary },
+                          ]}>
+                          {month.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+                <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>TRIP LENGTH</Text>
+                <View style={styles.modeRow}>
+                  {TRIP_LENGTHS.map((length) => {
+                    const active = tripLength === length.key;
+                    return (
+                      <Pressable
+                        key={length.key}
+                        onPress={() => setTripLength(length.key)}
+                        style={[
+                          styles.modeChip,
+                          {
+                            backgroundColor: active ? colors.tintSoft : colors.surfaceSubtle,
+                            borderColor: active ? colors.tint : colors.border,
+                          },
+                        ]}>
+                        <Text
+                          style={[
+                            styles.modeChipText,
+                            { color: active ? colors.tint : colors.textSecondary },
+                          ]}>
+                          {length.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+                <Pressable
+                  onPress={() => setFlexDays((value) => !value)}
+                  style={[
+                    styles.flexToggle,
+                    {
+                      backgroundColor: flexDays ? colors.tintSoft : colors.surfaceSubtle,
+                      borderColor: flexDays ? colors.tint : colors.border,
+                    },
+                  ]}>
+                  <Text
+                    style={{
+                      color: flexDays ? colors.tint : colors.textSecondary,
+                      fontSize: 12,
+                      fontWeight: '700',
+                    }}>
+                    {flexDays ? 'Dates can move ± 3 days' : 'Use these dates as shown'}
+                  </Text>
+                </Pressable>
+              </>
+            )}
 
             <Text style={[styles.fieldLabel, { color: colors.textMuted }]}>
               BUDGET (USD · OPTIONAL)
@@ -624,6 +825,61 @@ export default function TripsScreen() {
                 </Text>
               )}
             </Pressable>
+          </View>
+        )}
+
+        {session?.user && (
+          <View
+            style={[
+              styles.card,
+              { backgroundColor: colors.surface, borderColor: colors.border },
+            ]}>
+            <Text style={[styles.cardTitle, { color: colors.text }]}>Where you have been</Text>
+            <Text style={[styles.cardSub, { color: colors.textSecondary }]}>
+              Green pins are landmarks you visited. Coral pins are still planned. Teal lines are journeys you recorded.
+            </Text>
+            <View style={styles.mapStatsRow}>
+              <View style={styles.mapStat}>
+                <Text style={[styles.statValue, { color: colors.success }]}>
+                  {mapStats.visitedPlaces}
+                </Text>
+                <Text style={[styles.statLabel, { color: colors.textMuted }]}>Visited</Text>
+              </View>
+              <View style={styles.mapStat}>
+                <Text style={[styles.statValue, { color: colors.text }]}>
+                  {mapStats.citiesVisited}
+                </Text>
+                <Text style={[styles.statLabel, { color: colors.textMuted }]}>Cities</Text>
+              </View>
+              <View style={styles.mapStat}>
+                <Text style={[styles.statValue, { color: colors.tint }]}>
+                  {mapStats.mappedPlaces}
+                </Text>
+                <Text style={[styles.statLabel, { color: colors.textMuted }]}>On map</Text>
+              </View>
+            </View>
+            <TravelMap
+              points={mapPlaces.map((place) => ({
+                id: place.id,
+                title: place.title,
+                latitude: place.latitude,
+                longitude: place.longitude,
+                visited: place.visited,
+                subtitle: place.tripTitle,
+              }))}
+              paths={mapJourneys.map((journey) => journey.points)}
+              height={250}
+              onPressPoint={(point) => {
+                const match = mapPlaces.find((place) => place.id === point.id);
+                if (match?.activityId) {
+                  router.push(`/activity/${encodeURIComponent(match.activityId)}` as Href);
+                  return;
+                }
+                if (match?.tripId) {
+                  router.push(`/trip/${encodeURIComponent(match.tripId)}` as Href);
+                }
+              }}
+            />
           </View>
         )}
 
@@ -704,6 +960,9 @@ export default function TripsScreen() {
                   trip={tripItem}
                   onCycleStatus={handleCycleStatus}
                   onDelete={handleDeleteTrip}
+                  onOpenTrip={(trip) =>
+                    router.push(`/trip/${encodeURIComponent(trip.id)}` as Href)
+                  }
                   onOpenActivity={(act) =>
                     router.push(`/activity/${encodeURIComponent(act.id)}` as Href)
                   }
@@ -885,6 +1144,29 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: 10,
   },
+  modeRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 10,
+  },
+  modeChip: {
+    flex: 1,
+    alignItems: 'center',
+    paddingVertical: 9,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  modeChipText: {
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  flexToggle: {
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginBottom: 12,
+  },
   flexOne: {
     flex: 1,
   },
@@ -905,6 +1187,14 @@ const styles = StyleSheet.create({
   },
   listSection: {
     marginTop: 2,
+  },
+  mapStatsRow: {
+    flexDirection: 'row',
+    marginBottom: 14,
+    marginTop: 4,
+  },
+  mapStat: {
+    flex: 1,
   },
   filterRow: {
     gap: 8,

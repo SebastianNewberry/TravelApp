@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { handle } from "hono/aws-lambda";
+import { streamHandle } from "hono/aws-lambda";
 import { cors } from "hono/cors";
 import { logger } from "hono/logger";
 import { registerAiRoutes } from "./routes/ai";
@@ -16,7 +16,7 @@ aiApp.use(
   "*",
   cors({
     origin: (origin) => resolveCorsOrigin(origin),
-    allowHeaders: ["Content-Type", "Authorization", "Cookie"],
+    allowHeaders: ["Content-Type", "Authorization", "Cookie", "Accept"],
     allowMethods: ["GET", "POST", "OPTIONS"],
     credentials: true,
   }),
@@ -33,5 +33,5 @@ aiApp.get("/", (c) => {
 
 registerAiRoutes(aiApp);
 
-export const handler = handle(aiApp);
+export const handler = streamHandle(aiApp);
 export default aiApp;

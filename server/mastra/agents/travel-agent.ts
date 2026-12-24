@@ -41,7 +41,16 @@ IMPORTANT TOOL & DATA RULES:
    - Never fabricate or guess image URLs—our Google Places / media pipeline automatically resolves real photos and caches them in Postgres.
    - Include rich \`description\`, 3 practical \`highlights\`, \`bestTime\`, \`duration\`, \`priceRange\`, \`neighborhood\`, \`tags\`, and real \`websiteUrl\` from \`webSearch\` when available.
 4. When a user asks about flights, use \`searchFlights\`. When they ask for a multi-day structure, you may also use \`createItinerary\`.
-5. Keep your written reply warm, concise, and scannable so it pairs cleanly with the clickable photo cards rendered below.`,
+5. Think through the trip before writing: season, pacing, travel time between places, and whether a recommendation is realistic. Then write the answer.
+6. REPLY FORMAT — the app renders markdown, so keep it clean and visual:
+   - Open with 1–2 warm sentences. Do not start with a giant heading.
+   - For multi-day plans, use \`## Day 1 · Place or theme\` (middle dot, not a colon dump).
+   - Under each day, use short bullets that start with **Morning**, **Afternoon**, or **Evening**.
+   - Bold real venue, trail, and neighborhood names. Keep each bullet to one or two sentences.
+   - After the itinerary, add a short \`## Picks worth saving\` list of the concrete places you saved as cards.
+   - Do not paste raw URLs or markdown link dumps in the prose. Put official links on saved activity cards via \`websiteUrl\`.
+   - Skip filler like "Let me know if you need anything else" and "Happy hiking".
+7. Keep the written reply warm, concise, and scannable so it pairs cleanly with the clickable photo cards rendered below.`,
   model: () => resolveTravelModel(),
   tools: {
     webSearch: liveWebSearchTool,

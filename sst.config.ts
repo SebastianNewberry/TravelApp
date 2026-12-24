@@ -61,6 +61,7 @@ export default $config({
       handler: "server/ai-lambda.handler",
       timeout: "10 minutes",
       memory: "2048 MB",
+      streaming: true,
       link: aiSecrets,
       nodejs: {
         install: [

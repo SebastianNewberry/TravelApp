@@ -5,9 +5,13 @@ export const TRUSTED_ORIGINS = [
   "https://lij4o25cnxkdw2viioynd7xzdy0czwrk.lambda-url.us-east-1.on.aws",
   "https://pezqajenysa3qbztgppxoafwgy0uwmry.lambda-url.us-east-1.on.aws",
   "http://localhost:8081",
+  "http://localhost:8082",
   "http://localhost:3000",
   "http://127.0.0.1:8081",
+  "http://127.0.0.1:8082",
   "http://127.0.0.1:3000",
+  "http://localhost:*",
+  "http://127.0.0.1:*",
 ] as const;
 
 const EXACT_ALLOWED_ORIGINS = new Set<string>([
@@ -15,8 +19,10 @@ const EXACT_ALLOWED_ORIGINS = new Set<string>([
   "https://lij4o25cnxkdw2viioynd7xzdy0czwrk.lambda-url.us-east-1.on.aws",
   "https://pezqajenysa3qbztgppxoafwgy0uwmry.lambda-url.us-east-1.on.aws",
   "http://localhost:8081",
+  "http://localhost:8082",
   "http://localhost:3000",
   "http://127.0.0.1:8081",
+  "http://127.0.0.1:8082",
   "http://127.0.0.1:3000",
 ]);
 

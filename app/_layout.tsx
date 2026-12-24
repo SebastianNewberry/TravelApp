@@ -72,6 +72,12 @@ function RootLayoutNav() {
           }}
         />
         <Stack.Screen
+          name="trip/[id]"
+          options={{
+            headerShown: false,
+          }}
+        />
+        <Stack.Screen
           name="modal"
           options={{
             presentation: 'modal',

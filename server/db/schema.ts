@@ -75,9 +75,15 @@ export const trip = pgTable("trip", {
   destination: text("destination").notNull(),
   startDate: text("start_date"),
   endDate: text("end_date"),
+  tripType: text("trip_type"), // 'roundtrip' | 'oneway'
+  dateMode: text("date_mode"), // 'exact' | 'flexible'
+  flexibilityDays: integer("flexibility_days"),
   budget: integer("budget"),
   status: text("status").notNull().default("planning"), // 'planning' | 'booked' | 'completed' | 'cancelled'
   notes: text("notes"),
+  destinationLat: text("destination_lat"),
+  destinationLng: text("destination_lng"),
+  trackingActive: boolean("tracking_active").notNull().default(false),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
@@ -166,7 +172,22 @@ export const tripActivity = pgTable("trip_activity", {
     .references(() => travelActivity.id, { onDelete: "cascade" }),
   dayNumber: integer("day_number"),
   notes: text("notes"),
+  visited: boolean("visited").notNull().default(false),
+  visitedAt: timestamp("visited_at"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const tripTrackPoint = pgTable("trip_track_point", {
+  id: text("id")
+    .primaryKey()
+    .$defaultFn(() => crypto.randomUUID()),
+  tripId: text("trip_id")
+    .notNull()
+    .references(() => trip.id, { onDelete: "cascade" }),
+  latitude: text("latitude").notNull(),
+  longitude: text("longitude").notNull(),
+  accuracy: text("accuracy"),
+  recordedAt: timestamp("recorded_at").notNull().defaultNow(),
 });
 
 // -------------------------------------------------------------
@@ -192,6 +213,7 @@ export const tripRelations = relations(trip, ({ one, many }) => ({
     references: [user.id],
   }),
   tripActivities: many(tripActivity),
+  trackPoints: many(tripTrackPoint),
 }));
 
 export const travelActivityRelations = relations(travelActivity, ({ many }) => ({
@@ -206,6 +228,13 @@ export const tripActivityRelations = relations(tripActivity, ({ one }) => ({
   activity: one(travelActivity, {
     fields: [tripActivity.activityId],
     references: [travelActivity.id],
+  }),
+}));
+
+export const tripTrackPointRelations = relations(tripTrackPoint, ({ one }) => ({
+  trip: one(trip, {
+    fields: [tripTrackPoint.tripId],
+    references: [trip.id],
   }),
 }));
 

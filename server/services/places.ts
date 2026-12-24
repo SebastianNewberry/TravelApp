@@ -179,6 +179,52 @@ async function lookupWikimediaPhoto(query: string): Promise<string | undefined> 
   return undefined;
 }
 
+const FALLBACK_COORDS: Record<string, { latitude: string; longitude: string }> = {
+  paris: { latitude: "48.8566", longitude: "2.3522" },
+  tokyo: { latitude: "35.6762", longitude: "139.6503" },
+  lisbon: { latitude: "38.7223", longitude: "-9.1393" },
+  rome: { latitude: "41.9028", longitude: "12.4964" },
+  reykjavik: { latitude: "64.1466", longitude: "-21.9426" },
+  london: { latitude: "51.5074", longitude: "-0.1278" },
+  barcelona: { latitude: "41.3874", longitude: "2.1686" },
+  amsterdam: { latitude: "52.3676", longitude: "4.9041" },
+  "new york": { latitude: "40.7128", longitude: "-74.0060" },
+  lucerne: { latitude: "47.0502", longitude: "8.3093" },
+  switzerland: { latitude: "46.8182", longitude: "8.2275" },
+  zurich: { latitude: "47.3769", longitude: "8.5417" },
+  kyoto: { latitude: "35.0116", longitude: "135.7681" },
+};
+
+function fallbackCoords(query: string) {
+  const key = query
+    .toLowerCase()
+    .replace(/\(.*?\)/g, "")
+    .split(",")[0]
+    .trim();
+  return FALLBACK_COORDS[key] ?? null;
+}
+
+export async function geocodeDestination(
+  destination: string,
+): Promise<{ latitude: string; longitude: string } | null> {
+  const query = destination.trim();
+  if (!query) return null;
+
+  const googleKey = getGooglePlacesApiKey();
+  if (googleKey) {
+    try {
+      const result = await lookupWithGooglePlaces(query, googleKey);
+      if (result?.latitude && result?.longitude) {
+        return { latitude: result.latitude, longitude: result.longitude };
+      }
+    } catch (err: any) {
+      console.warn("Destination geocode warning:", err?.message);
+    }
+  }
+
+  return fallbackCoords(query);
+}
+
 export async function lookupPlaceDetailsAndPhoto(input: {
   title: string;
   destination: string;
